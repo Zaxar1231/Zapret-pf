@@ -1,10 +1,10 @@
 //! Запуск/остановка winws.exe с выбранным профилем.
 
 use std::fs::OpenOptions;
-use std::process::Stdio;
+use std::process::{Child, Stdio};
 use std::time::{Duration, Instant};
 
-use crate::config::GameFilter;
+use crate::config::{GameFilter, YoutubeWs};
 use crate::paths;
 use crate::profiles::Profile;
 use crate::sys;
@@ -13,11 +13,13 @@ use crate::sys;
 use std::os::windows::process::CommandExt;
 
 pub fn is_running() -> bool {
-    sys::process_running("winws.exe")
+    paths::WINWS_NAMES.iter().any(|n| sys::process_running(n))
 }
 
 pub fn stop() {
-    sys::kill_process("winws.exe");
+    for n in paths::WINWS_NAMES {
+        sys::kill_process(n);
+    }
     // ждём, пока процесс действительно завершится
     let t = Instant::now();
     while is_running() && t.elapsed() < Duration::from_secs(5) {
@@ -42,21 +44,25 @@ pub fn ensure_user_lists() {
     }
 }
 
-/// Запускает winws.exe с профилем. Процесс работает независимо от окна приложения.
-pub fn start(profile: &Profile, game: GameFilter) -> Result<(), String> {
+/// Проверки и подготовка перед запуском (делается один раз — на подбор тоже).
+pub fn prepare() -> Result<(), String> {
     if !paths::zapret_installed() {
         return Err("Файлы zapret не найдены. Обновите zapret в настройках.".into());
     }
     if sys::service_exists("zapret") {
         return Err("Обнаружена служба zapret из service.bat. Удалите её в настройках, чтобы избежать конфликта.".into());
     }
-    if is_running() {
-        stop();
-    }
     ensure_user_lists();
     sys::enable_tcp_timestamps();
+    Ok(())
+}
 
-    let args = profile.resolved_args(game);
+/// Запускает движок и ждёт `settle`: если за это время процесс упал — ошибка
+/// (неверные аргументы или проблема с драйвером WinDivert).
+pub fn spawn(profile: &Profile, game: GameFilter, yt: YoutubeWs, settle: Duration) -> Result<Child, String> {
+    let args = profile.resolved_args(game, yt);
+    let exe = paths::winws_exe();
+    let exe_name = exe.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
     let log = OpenOptions::new()
         .create(true)
         .write(true)
@@ -65,7 +71,7 @@ pub fn start(profile: &Profile, game: GameFilter) -> Result<(), String> {
         .map_err(|e| e.to_string())?;
     let log_err = log.try_clone().map_err(|e| e.to_string())?;
 
-    let mut cmd = std::process::Command::new(paths::winws_exe());
+    let mut cmd = std::process::Command::new(&exe);
     cmd.args(&args)
         .current_dir(paths::bin_dir())
         .stdin(Stdio::null())
@@ -74,19 +80,32 @@ pub fn start(profile: &Profile, game: GameFilter) -> Result<(), String> {
     #[cfg(windows)]
     cmd.creation_flags(sys::CREATE_NO_WINDOW | sys::CREATE_NEW_PROCESS_GROUP);
 
-    let mut child = cmd.spawn().map_err(|e| format!("Не удалось запустить winws.exe: {e}"))?;
-
-    // Если процесс упал сразу — это ошибка аргументов или драйвера WinDivert.
+    let mut child = cmd.spawn().map_err(|e| format!("Не удалось запустить {exe_name}: {e}"))?;
     let t = Instant::now();
-    while t.elapsed() < Duration::from_millis(1500) {
+    while t.elapsed() < settle {
         if let Ok(Some(status)) = child.try_wait() {
             let tail = std::fs::read_to_string(paths::log_file()).unwrap_or_default();
             let tail: String = tail.lines().rev().take(4).collect::<Vec<_>>().into_iter().rev().collect::<Vec<_>>().join("\n");
-            return Err(format!("winws.exe завершился (код {:?}).\n{}", status.code(), tail));
+            return Err(format!("{exe_name} завершился (код {:?}).\n{}", status.code(), tail));
         }
-        std::thread::sleep(Duration::from_millis(100));
+        std::thread::sleep(Duration::from_millis(50));
     }
-    Ok(())
+    Ok(child)
+}
+
+/// Быстрая остановка процесса, запущенного через [`spawn`].
+pub fn kill_child(mut child: Child) {
+    let _ = child.kill();
+    let _ = child.wait();
+}
+
+/// Запускает движок с профилем. Процесс работает независимо от окна приложения.
+pub fn start(profile: &Profile, game: GameFilter, yt: YoutubeWs) -> Result<(), String> {
+    prepare()?;
+    if is_running() {
+        stop();
+    }
+    spawn(profile, game, yt, Duration::from_millis(1500)).map(drop)
 }
 
 /// Локальная версия zapret — из строки `set "LOCAL_VERSION=x.y.z"` в service.bat.

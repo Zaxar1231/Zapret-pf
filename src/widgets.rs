@@ -233,7 +233,7 @@ pub fn switch(ui: &mut Ui, pal: &Palette, on: &mut bool) -> Response {
 }
 
 /// MD3 Segmented button. Возвращает индекс, если выбор изменился.
-pub fn segmented(ui: &mut Ui, pal: &Palette, items: &[&str], selected: usize) -> Option<usize> {
+pub fn segmented(ui: &mut Ui, pal: &Palette, id: &str, items: &[&str], selected: usize) -> Option<usize> {
     let width = ui.available_width();
     let (rect, _) = ui.allocate_exact_size(vec2(width, 40.0), Sense::hover());
     let n = items.len().max(1);
@@ -241,7 +241,7 @@ pub fn segmented(ui: &mut Ui, pal: &Palette, items: &[&str], selected: usize) ->
     let mut changed = None;
     for (i, label) in items.iter().enumerate() {
         let r = Rect::from_min_size(pos2(rect.left() + seg_w * i as f32, rect.top()), vec2(seg_w, 40.0));
-        let resp = ui.interact(r, ui.scope_id().with(("seg", i, label)), Sense::click());
+        let resp = ui.interact(r, ui.scope_id().with(("seg", id, i)), Sense::click());
         let radius = CornerRadius {
             nw: if i == 0 { 20 } else { 0 },
             sw: if i == 0 { 20 } else { 0 },

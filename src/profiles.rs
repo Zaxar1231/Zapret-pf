@@ -1,10 +1,11 @@
 //! Профили (стратегии) zapret — это файлы `general*.bat` из flowseal/zapret-discord-youtube.
-//! Каждый .bat запускает `bin\winws.exe` с длинным списком аргументов. Мы разбираем
-//! этот список и запускаем winws.exe напрямую — без консольных окон и без .bat.
+//! Каждый .bat запускает движок (`bin\winws2.exe` в zapret 2.x, `bin\winws.exe` в 1.x)
+//! с длинным списком аргументов. Мы разбираем этот список и запускаем движок напрямую —
+//! без консольных окон и без .bat.
 
 use std::path::Path;
 
-use crate::config::GameFilter;
+use crate::config::{GameFilter, YoutubeWs};
 use crate::paths;
 
 #[derive(Clone, Debug)]
@@ -18,24 +19,43 @@ pub struct Profile {
 }
 
 impl Profile {
-    /// Готовые аргументы для запуска winws.exe.
-    pub fn resolved_args(&self, game: GameFilter) -> Vec<String> {
+    /// Готовые аргументы для запуска движка.
+    pub fn resolved_args(&self, game: GameFilter, yt: YoutubeWs) -> Vec<String> {
         let zapret = paths::with_trailing_sep(&paths::zapret_dir());
         let bin = paths::with_trailing_sep(&paths::bin_dir());
         let lists = paths::with_trailing_sep(&paths::lists_dir());
+        let lua = paths::with_trailing_sep(&paths::lua_dir());
         let (gtcp, gudp) = game.ports();
-        self.args
-            .iter()
-            .map(|a| {
-                a.replace("%BIN%", &bin)
-                    .replace("%LISTS%", &lists)
-                    .replace("%~dp0", &zapret)
-                    .replace("%GameFilterTCP%", gtcp)
-                    .replace("%GameFilterUDP%", gudp)
-                    .replace("%GameFilter%", gtcp)
-                    .replace("%%", "%")
-            })
-            .collect()
+        let mut out = Vec::new();
+        for a in &self.args {
+            // переменные, которые раскрываются в несколько аргументов (или в ничто)
+            match a.as_str() {
+                "%YoutubeWSOptions%" => {
+                    out.extend(yt.options(&lua));
+                    continue;
+                }
+                "%YoutubeWSProfile%" => {
+                    out.extend(yt.profile());
+                    continue;
+                }
+                _ => {}
+            }
+            let v = a
+                .replace("%BIN%", &bin)
+                .replace("%LISTS%", &lists)
+                .replace("%LUA%", &lua)
+                .replace("%~dp0", &zapret)
+                .replace("%GameFilterTCP%", gtcp)
+                .replace("%GameFilterUDP%", gudp)
+                .replace("%GameFilter%", gtcp)
+                .replace("%YoutubeWSOptions%", "")
+                .replace("%YoutubeWSProfile%", "")
+                .replace("%%", "%");
+            if !v.is_empty() {
+                out.push(v);
+            }
+        }
+        out
     }
 }
 
@@ -104,34 +124,42 @@ fn natural_key(s: &str) -> String {
     out
 }
 
-/// Извлекает аргументы winws.exe из текста .bat.
+/// Извлекает аргументы движка из текста .bat.
 pub fn parse_bat_args(text: &str) -> Option<Vec<String>> {
-    // 1. Склеиваем строки, продолженные символом ^ в конце.
+    // 1. Склеиваем строки, продолженные символом ^ в конце. Пустые строки внутри
+    //    продолжения пропускаем: zapret 2.x разделяет ими блоки аргументов.
     let mut logical = Vec::new();
     let mut cur = String::new();
+    let mut continuing = false;
     for line in text.lines() {
         let t = line.trim_end();
+        if continuing && t.trim().is_empty() {
+            continue;
+        }
         if let Some(stripped) = t.strip_suffix('^') {
             cur.push_str(stripped);
             cur.push(' ');
+            continuing = true;
         } else {
             cur.push_str(t);
             logical.push(std::mem::take(&mut cur));
+            continuing = false;
         }
     }
     if !cur.is_empty() {
         logical.push(cur);
     }
 
-    // 2. Ищем строку с запуском winws.exe.
+    // 2. Ищем строку с запуском движка.
     for line in logical {
         let l = line.trim_start();
         if l.starts_with("::") || l.to_lowercase().starts_with("rem ") {
             continue;
         }
         let lower = line.to_lowercase();
-        if let Some(pos) = lower.find("winws.exe") {
-            let rest = &line[pos + "winws.exe".len()..];
+        let found = paths::WINWS_NAMES.iter().find_map(|n| lower.find(n).map(|p| p + n.len()));
+        if let Some(end) = found {
+            let rest = &line[end..];
             let rest = rest.strip_prefix('"').unwrap_or(rest);
             let args = tokenize(rest);
             if !args.is_empty() {
@@ -198,6 +226,33 @@ start "zapret: %~n0" /min "%BIN%winws.exe" --wf-tcp=80,443,%GameFilterTCP% --wf-
         assert!(args.contains(&"--hostlist=%LISTS%list-general.txt".to_string()));
         assert!(args.contains(&"--new".to_string()));
         assert_eq!(args.last().unwrap(), "--dpi-desync-fake-tls=%BIN%tls clienthello.bin");
+    }
+
+    #[test]
+    fn parses_zapret2_bat_with_blank_lines() {
+        let bat = "@echo off\r\nset \"LUA=%~dp0lua\\\"\r\n\
+start \"zapret: %~n0\" /min \"%BIN%winws2.exe\" --wf-tcp-out=80,443,%GameFilterTCP% %YoutubeWSOptions% ^\r\n\
+\r\n\
+--lua-init=@\"%LUA%blobs.lua\" ^\r\n\
+\r\n\
+%YoutubeWSProfile% ^\r\n\
+--name=\"Domain Quic\" ^\r\n\
+--hostlist=\"%LISTS%list-general.txt\"         --hostlist=\"%LISTS%list-general-user.txt\" ^\r\n\
+--lua-desync=fake:blob=ACTIVE_GAME:repeats=12:payload=all\r\n";
+        let args = parse_bat_args(bat).unwrap();
+        assert_eq!(args[0], "--wf-tcp-out=80,443,%GameFilterTCP%");
+        assert!(args.contains(&"--lua-init=@%LUA%blobs.lua".to_string()));
+        assert!(args.contains(&"--name=Domain Quic".to_string()));
+        assert_eq!(args.last().unwrap(), "--lua-desync=fake:blob=ACTIVE_GAME:repeats=12:payload=all");
+
+        let p = Profile { id: "general".into(), title: "GENERAL".into(), args: args.clone() };
+        let off = p.resolved_args(GameFilter::Off, YoutubeWs::Disabled);
+        assert!(off.iter().all(|a| !a.contains('%')), "{off:?}");
+        assert!(!off.iter().any(|a| a.contains("GooglevideoWS")));
+        let on = p.resolved_args(GameFilter::Off, YoutubeWs::WsDisorder);
+        assert!(on.iter().any(|a| a == "--name=GooglevideoWS"));
+        assert!(on.iter().any(|a| a.starts_with("--lua-init=@") && a.ends_with("wssize-retry.lua")));
+        assert_eq!(on.len(), off.len() + 4 + 12);
     }
 
     #[test]

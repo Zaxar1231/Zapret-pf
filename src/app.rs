@@ -7,7 +7,7 @@ use std::time::{Duration, Instant};
 
 use egui::{pos2, vec2, Align, Align2, Color32, CornerRadius, Layout, Rect, Sense, Stroke, StrokeKind, Theme, Ui};
 
-use crate::config::{Config, GameFilter, TestScore, ThemeMode};
+use crate::config::{Config, GameFilter, TestScore, ThemeMode, YoutubeWs};
 use crate::profiles::{self, Profile};
 use crate::theme::{self, Palette};
 use crate::tester::{self, TestEvent};
@@ -247,8 +247,9 @@ impl ZapretApp {
         self.busy = Busy::Connecting;
         self.pause_poll.store(true, Ordering::Relaxed);
         let game = self.cfg.game_filter;
+        let yt = self.cfg.youtube_ws;
         self.bg(move |tx, ctx| {
-            let r = zapret::start(&p, game).map(|_| p.id.clone());
+            let r = zapret::start(&p, game, yt).map(|_| p.id.clone());
             Self::send(&tx, &ctx, Msg::Connected(r));
         });
     }
@@ -313,14 +314,21 @@ impl ZapretApp {
             };
             profiles.sort_by_key(key);
         } else {
+            // сначала — профили, которые раньше работали лучше: подбор чаще всего
+            // заканчивается на первом же из них
             self.failover_from = None;
-            self.cfg.scores.clear();
+            let scores = std::mem::take(&mut self.cfg.scores);
+            profiles.sort_by_key(|p| {
+                let s = scores.get(&p.id).cloned().unwrap_or_default();
+                (std::cmp::Reverse(s.ok), if s.ok > 0 { s.avg_ms } else { u64::MAX })
+            });
         }
         self.busy = Busy::Testing { index: 0, total: profiles.len(), profile: String::new(), auto: failover };
         let game = self.cfg.game_filter;
+        let yt = self.cfg.youtube_ws;
         let cancel = self.cancel.clone();
         self.bg(move |tx, ctx| {
-            tester::run_auto_select(profiles, game, cancel, failover, |ev| Self::send(&tx, &ctx, Msg::Test(ev)));
+            tester::run_auto_select(profiles, game, yt, cancel, failover, |ev| Self::send(&tx, &ctx, Msg::Test(ev)));
         });
     }
 
@@ -382,7 +390,7 @@ impl ZapretApp {
                             self.crash_times.retain(|t| t.elapsed() < Duration::from_secs(600));
                             self.crash_times.push(Instant::now());
                             if self.crash_times.len() <= 2 {
-                                self.notify("winws.exe неожиданно завершился — перезапускаю");
+                                self.notify("Движок zapret неожиданно завершился — перезапускаю");
                                 self.connect();
                             } else {
                                 self.crash_times.clear();
@@ -915,14 +923,35 @@ impl ZapretApp {
         ui.add_space(4.0);
         let labels: Vec<&str> = GameFilter::ALL.iter().map(|g| g.label()).collect();
         let cur = GameFilter::ALL.iter().position(|g| *g == self.cfg.game_filter).unwrap_or(0);
-        if let Some(i) = widgets::segmented(ui, pal, &labels, cur) {
+        if let Some(i) = widgets::segmented(ui, pal, "game", &labels, cur) {
             self.cfg.game_filter = GameFilter::ALL[i];
             self.cfg.save();
             if self.connected && !self.is_busy() {
                 self.connect();
             }
         }
-        ui.add_space(4.0);
+        ui.add_space(12.0);
+
+        // YouTube WS есть только в zapret 2.x
+        if paths::bin_dir().join("winws2.exe").exists() {
+            ui.label(egui::RichText::new("YouTube WS").font(theme::regular(16.0)).color(pal.on_surface));
+            ui.label(
+                egui::RichText::new("Дополнительный обход для видео YouTube (googlevideo). По умолчанию — Disorder.")
+                    .font(theme::regular(13.0))
+                    .color(pal.on_surface_variant),
+            );
+            ui.add_space(4.0);
+            let labels: Vec<&str> = YoutubeWs::ALL.iter().map(|g| g.label()).collect();
+            let cur = YoutubeWs::ALL.iter().position(|g| *g == self.cfg.youtube_ws).unwrap_or(2);
+            if let Some(i) = widgets::segmented(ui, pal, "ytws", &labels, cur) {
+                self.cfg.youtube_ws = YoutubeWs::ALL[i];
+                self.cfg.save();
+                if self.connected && !self.is_busy() {
+                    self.connect();
+                }
+            }
+            ui.add_space(4.0);
+        }
 
         let mut v = self.cfg.autoconnect;
         Self::setting_row(ui, pal, "Подключаться при запуске", "Сразу включать выбранный профиль", |ui| {
@@ -972,7 +1001,7 @@ impl ZapretApp {
         ui.add_space(4.0);
         let labels: Vec<&str> = ThemeMode::ALL.iter().map(|t| t.label()).collect();
         let cur = ThemeMode::ALL.iter().position(|t| *t == self.cfg.theme).unwrap_or(0);
-        if let Some(i) = widgets::segmented(ui, pal, &labels, cur) {
+        if let Some(i) = widgets::segmented(ui, pal, "theme", &labels, cur) {
             self.cfg.theme = ThemeMode::ALL[i];
             self.cfg.save();
             apply_theme_pref(ui.ctx(), self.cfg.theme);

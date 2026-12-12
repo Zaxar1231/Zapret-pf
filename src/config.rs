@@ -37,6 +37,79 @@ impl GameFilter {
     }
 }
 
+/// Режим YouTube WS из zapret 2.x (`utils\youtube_ws.enabled` в service.bat).
+/// По умолчанию в zapret 2.0 включён `ws-disorder`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub enum YoutubeWs {
+    Disabled,
+    WsFake,
+    #[default]
+    WsDisorder,
+    WsDisorder2,
+}
+
+impl YoutubeWs {
+    pub const ALL: [YoutubeWs; 4] = [YoutubeWs::Disabled, YoutubeWs::WsFake, YoutubeWs::WsDisorder, YoutubeWs::WsDisorder2];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            YoutubeWs::Disabled => "Выкл",
+            YoutubeWs::WsFake => "Fake",
+            YoutubeWs::WsDisorder => "Disorder",
+            YoutubeWs::WsDisorder2 => "Disorder 2",
+        }
+    }
+
+    /// (действия для ClientHello, доп. глобальные опции) — как в `:youtube_ws_status`.
+    fn parts(self) -> Option<(&'static [&'static str], &'static [&'static str])> {
+        match self {
+            YoutubeWs::Disabled => None,
+            YoutubeWs::WsFake => Some((
+                &["--lua-desync=fake:blob=gz:tcp_seq=-10000:tcp_ack=-66000:ip_id=zero:repeats=5", "--lua-desync=multidisorder:pos=1,midsld:ip_id=zero"],
+                &["--blob=gz:0x00000000"],
+            )),
+            YoutubeWs::WsDisorder => Some((&["--lua-desync=multidisorder:pos=1,midsld-1:ip_id=zero"], &[])),
+            YoutubeWs::WsDisorder2 => Some((&["--lua-desync=multidisorder:pos=1,sld+2,midsld+2,endhost-3:ip_id=zero"], &[])),
+        }
+    }
+
+    /// Значение `%YoutubeWSOptions%` (lua — путь к папке lua с разделителем на конце).
+    pub fn options(self, lua: &str) -> Vec<String> {
+        let Some((_, extra)) = self.parts() else { return Vec::new() };
+        let mut v = vec![
+            "--wf-tcp-empty=1".to_string(),
+            "--ipcache-hostname=1".to_string(),
+            format!("--lua-init=@{lua}wssize-compensate.lua"),
+            format!("--lua-init=@{lua}wssize-retry.lua"),
+        ];
+        v.extend(extra.iter().map(|s| s.to_string()));
+        v
+    }
+
+    /// Значение `%YoutubeWSProfile%`.
+    pub fn profile(self) -> Vec<String> {
+        let Some((actions, _)) = self.parts() else { return Vec::new() };
+        let mut v: Vec<String> = [
+            "--name=GooglevideoWS",
+            "--filter-tcp=443",
+            "--hostlist-domains=googlevideo.com",
+            "--payload=all",
+            "--in-range=-s1",
+            "--lua-desync=wssize_first_retry",
+            "--lua-desync=wssize_compensate",
+            "--in-range=x",
+            "--lua-desync=wssize:wsize=1:scale=1",
+            "--payload=tls_client_hello",
+        ]
+        .iter()
+        .map(|s| s.to_string())
+        .collect();
+        v.extend(actions.iter().map(|s| s.to_string()));
+        v.push("--new".into());
+        v
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, Default)]
 pub enum ThemeMode {
     #[default]
@@ -68,6 +141,7 @@ pub struct TestScore {
 pub struct Config {
     pub selected_profile: Option<String>,
     pub game_filter: GameFilter,
+    pub youtube_ws: YoutubeWs,
     pub autostart: bool,
     pub autoconnect: bool,
     pub check_updates: bool,
@@ -84,6 +158,7 @@ impl Default for Config {
         Self {
             selected_profile: None,
             game_filter: GameFilter::Off,
+            youtube_ws: YoutubeWs::WsDisorder,
             autostart: false,
             autoconnect: true,
             check_updates: true,

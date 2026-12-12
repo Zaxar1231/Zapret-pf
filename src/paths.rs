@@ -24,8 +24,17 @@ pub fn lists_dir() -> PathBuf {
     zapret_dir().join("lists")
 }
 
+pub fn lua_dir() -> PathBuf {
+    zapret_dir().join("lua")
+}
+
+/// Имена движка: zapret 2.x — `winws2.exe`, zapret 1.x — `winws.exe`.
+pub const WINWS_NAMES: [&str; 2] = ["winws2.exe", "winws.exe"];
+
+/// Путь к движку, который есть в установленной версии zapret.
 pub fn winws_exe() -> PathBuf {
-    bin_dir().join("winws.exe")
+    let bin = bin_dir();
+    WINWS_NAMES.iter().map(|n| bin.join(n)).find(|p| p.exists()).unwrap_or_else(|| bin.join(WINWS_NAMES[0]))
 }
 
 pub fn data_dir() -> PathBuf {
@@ -49,7 +58,7 @@ pub fn log_file() -> PathBuf {
 }
 
 pub fn zapret_installed() -> bool {
-    winws_exe().exists()
+    WINWS_NAMES.iter().any(|n| bin_dir().join(n).exists())
 }
 
 /// Путь в стиле Windows с завершающим разделителем — как `%~dp0` в .bat.

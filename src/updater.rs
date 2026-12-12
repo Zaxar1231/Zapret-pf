@@ -140,9 +140,9 @@ fn extract_zip(zip_path: &Path, dest: &Path) -> Result<(), String> {
     Ok(())
 }
 
-/// Ищет в распакованном архиве папку, содержащую `bin\winws.exe`.
+/// Ищет в распакованном архиве папку, содержащую `bin\winws2.exe` (или `bin\winws.exe`).
 fn find_zapret_root(dir: &Path, depth: u32) -> Option<PathBuf> {
-    if dir.join("bin").join("winws.exe").exists() {
+    if paths::WINWS_NAMES.iter().any(|n| dir.join("bin").join(n).exists()) {
         return Some(dir.to_path_buf());
     }
     if depth == 0 {
@@ -200,7 +200,7 @@ pub fn install_zapret_zip(zip_path: &Path, progress: &mut dyn FnMut(String)) -> 
 
     progress("Распаковка…".into());
     extract_zip(&zip_path, &ex)?;
-    let root = find_zapret_root(&ex, 3).ok_or("в архиве нет bin\\winws.exe")?;
+    let root = find_zapret_root(&ex, 3).ok_or("в архиве нет bin\\winws2.exe. Возможно, антивирус удалил файл при распаковке — добавьте папку приложения в исключения")?;
 
     progress("Установка…".into());
     zapret::stop();
@@ -342,11 +342,17 @@ mod install_tests {
         assert_eq!(std::fs::read_to_string(lists.join("list-general-user.txt")).unwrap(), "my.domain\n");
         let profiles = crate::profiles::load_profiles();
         assert!(profiles.len() > 5, "profiles: {}", profiles.len());
-        eprintln!("{:?}", profiles[0].resolved_args(crate::config::GameFilter::All));
+        eprintln!("{:?}", profiles[0].resolved_args(crate::config::GameFilter::All, crate::config::YoutubeWs::WsDisorder));
         for p in &profiles {
-            let args = p.resolved_args(crate::config::GameFilter::Off);
+            let args = p.resolved_args(crate::config::GameFilter::Off, crate::config::YoutubeWs::WsDisorder);
             assert!(args.iter().all(|a| !a.contains('%')), "{}: {:?}", p.id, args);
             assert!(args.iter().any(|a| a == "--new"));
+            // столько же блоков, сколько в самом .bat (без YouTube WS)
+            let off = p.resolved_args(crate::config::GameFilter::Off, crate::config::YoutubeWs::Disabled);
+            let text = std::fs::read_to_string(crate::paths::zapret_dir().join(format!("{}.bat", p.id))).unwrap();
+            let in_bat = text.matches("--new").count();
+            assert_eq!(off.iter().filter(|a| *a == "--new").count(), in_bat, "{}", p.id);
+            assert!(off.last().unwrap().starts_with("--"), "{}: {:?}", p.id, off.last());
         }
     }
 }

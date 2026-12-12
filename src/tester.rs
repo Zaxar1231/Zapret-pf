@@ -7,7 +7,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use crate::config::{GameFilter, TestScore};
+use crate::config::{GameFilter, TestScore, YoutubeWs};
 use crate::paths;
 use crate::profiles::Profile;
 use crate::zapret;
@@ -50,8 +50,8 @@ pub fn targets() -> Vec<String> {
 
 fn check_target(url: &str, limit: u64) -> Option<Duration> {
     let client = reqwest::blocking::Client::builder()
-        .timeout(Duration::from_secs(7))
-        .connect_timeout(Duration::from_secs(4))
+        .timeout(Duration::from_millis(4000))
+        .connect_timeout(Duration::from_millis(2500))
         .pool_max_idle_per_host(0)
         .user_agent("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/130 Safari/537.36")
         .build()
@@ -116,6 +116,7 @@ pub fn better(a: &TestScore, b: &TestScore) -> bool {
 pub fn run_auto_select(
     profiles: Vec<Profile>,
     game: GameFilter,
+    yt: YoutubeWs,
     cancel: Arc<AtomicBool>,
     stop_at_first_healthy: bool,
     mut emit: impl FnMut(TestEvent),
@@ -127,38 +128,35 @@ pub fn run_auto_select(
         return;
     }
     zapret::stop();
+    // проверки и netsh — один раз, а не перед каждым профилем
+    if let Err(e) = zapret::prepare() {
+        emit(TestEvent::Error(e));
+        emit(TestEvent::Done { best: None, cancelled: true });
+        return;
+    }
     let mut best: Option<(String, TestScore)> = None;
     let total = profiles.len();
     for (i, p) in profiles.iter().enumerate() {
         if cancel.load(Ordering::Relaxed) {
-            zapret::stop();
             emit(TestEvent::Done { best: best.map(|b| b.0), cancelled: true });
             return;
         }
         emit(TestEvent::Progress { index: i, total, profile: p.id.clone() });
-        let score = match zapret::start(p, game) {
-            Ok(()) => {
-                std::thread::sleep(Duration::from_millis(1200));
+        // WinDivert поднимается за доли секунды; упавший профиль ловим за это же время
+        let score = match zapret::spawn(p, game, yt, Duration::from_millis(600)) {
+            Ok(child) => {
                 let s = check_all(&targets);
-                zapret::stop();
+                zapret::kill_child(child);
                 s
             }
-            Err(e) => {
-                zapret::stop();
-                if i == 0 && e.contains("служба zapret") {
-                    emit(TestEvent::Error(e));
-                    emit(TestEvent::Done { best: None, cancelled: true });
-                    return;
-                }
-                TestScore { ok: 0, total: targets.len(), avg_ms: 0 }
-            }
+            Err(_) => TestScore { ok: 0, total: targets.len(), avg_ms: 0 },
         };
         if best.as_ref().map(|(_, b)| better(&score, b)).unwrap_or(score.ok > 0) {
             best = Some((p.id.clone(), score.clone()));
         }
         emit(TestEvent::Result { profile: p.id.clone(), score: score.clone() });
-        // все цели доступны и быстро — дальше можно не искать
-        if score.ok == score.total && score.total > 0 && score.avg_ms < 600 {
+        // всё открылось — этот профиль и берём, дальше не ищем
+        if score.ok == score.total && score.total > 0 && score.avg_ms < 1500 {
             break;
         }
         if stop_at_first_healthy && healthy(&score) {
