@@ -80,6 +80,8 @@ pub struct ZapretApp {
     tray_rx: Option<Receiver<crate::tray::TrayCmd>>,
     quitting: bool,
     hide_once: bool,
+    /// Профиль, для которого открыто окно с подробностями проверки.
+    details_for: Option<String>,
     /// Счётчик вызовов logic() — признак, что интерфейс не завис.
     frames: Arc<std::sync::atomic::AtomicU64>,
 }
@@ -125,6 +127,7 @@ impl ZapretApp {
             tray_rx: None,
             quitting: false,
             hide_once: false,
+            details_for: None,
             frames: Arc::new(std::sync::atomic::AtomicU64::new(0)),
             cfg,
         };
@@ -815,6 +818,7 @@ impl ZapretApp {
         };
         let best = self.best_scored();
         let mut clicked: Option<String> = None;
+        let mut open_details: Option<String> = None;
         let locked = matches!(self.busy, Busy::Testing { .. } | Busy::UpdatingZapret(_) | Busy::UpdatingApp(_));
 
         egui::Frame::new().fill(pal.surface_container_low).corner_radius(CornerRadius::same(16)).inner_margin(egui::Margin::same(4)).show(ui, |ui| {
@@ -841,7 +845,7 @@ impl ZapretApp {
                 let fg = if is_sel { pal.on_secondary_container } else { pal.on_surface };
                 widgets::text_at(ui, pos2(rect.left() + 52.0, rect.center().y - 9.0), Align2::LEFT_CENTER, &p.title, theme::semibold(15.0), fg);
                 let mut subtitle = format!("{}.bat", p.id);
-                if best.as_deref() == Some(&p.id) {
+                if best.as_deref() == Some(&p.id) && self.cfg.scores.get(&p.id).map(tester::healthy).unwrap_or(false) {
                     subtitle = format!("Рекомендуется · {subtitle}");
                 }
                 widgets::text_at(ui, pos2(rect.left() + 52.0, rect.center().y + 10.0), Align2::LEFT_CENTER, &subtitle, theme::regular(12.0), pal.on_surface_variant);
@@ -869,7 +873,14 @@ impl ZapretApp {
                     let g = ui.painter().layout_no_wrap(txt, theme::semibold(12.0), fg);
                     let r = Rect::from_min_size(pos2(right.x - g.size().x - 16.0, right.y - 12.0), vec2(g.size().x + 16.0, 24.0));
                     ui.painter().rect_filled(r, CornerRadius::same(8), bg);
+                    // чип кликабелен: открывает подробности проверки
+                    let chip = ui.interact(r.expand(4.0), ui.scope_id().with(("chip", &p.id)), Sense::click());
+                    widgets::state_layer(ui, &chip, r, CornerRadius::same(8), fg);
                     ui.painter().galley(r.center() - g.size() / 2.0, g, fg);
+                    if chip.clicked() {
+                        open_details = Some(p.id.clone());
+                    }
+                    chip.on_hover_text("Подробнее о проверке").on_hover_cursor(egui::CursorIcon::PointingHand);
                 }
 
                 if resp.clicked() {
@@ -880,8 +891,124 @@ impl ZapretApp {
                 }
             }
         });
-        if let Some(id) = clicked {
+        if let Some(id) = open_details {
+            self.details_for = Some(id);
+        } else if let Some(id) = clicked {
             self.select_profile(id);
+        }
+    }
+
+    /// MD3-диалог: что значит оценка профиля и что открылось, а что нет.
+    fn details_dialog(&mut self, ui: &mut Ui, pal: &Palette) {
+        let Some(id) = self.details_for.clone() else { return };
+        let Some(score) = self.cfg.scores.get(&id).cloned() else {
+            self.details_for = None;
+            return;
+        };
+        let title = profiles::short_title(&id);
+        let mut connect = false;
+        let mut close = false;
+        let modal = egui::Modal::new(egui::Id::unique("details-modal"))
+            .backdrop_color(Color32::from_black_alpha(100))
+            .frame(
+                egui::Frame::new()
+                    .fill(pal.surface_container_high)
+                    .corner_radius(CornerRadius::same(28))
+                    .inner_margin(egui::Margin::same(24)),
+            )
+            .show(ui.ctx(), |ui| {
+                let w = (ui.ctx().content_rect().width() - 64.0).clamp(260.0, 420.0);
+                ui.set_width(w);
+                ui.label(egui::RichText::new(format!("Профиль {title}")).font(theme::regular(22.0)).color(pal.on_surface));
+                ui.add_space(4.0);
+                let verdict = if score.total > 0 && score.ok == score.total {
+                    "Всё открылось — профиль подходит."
+                } else if tester::healthy(&score) {
+                    "Открылась часть сайтов — профиль работает не полностью."
+                } else {
+                    "Большинство сайтов не открылось — профиль не подходит."
+                };
+                ui.label(egui::RichText::new(verdict).font(theme::semibold(14.0)).color(pal.on_surface));
+                ui.add_space(2.0);
+                ui.add(
+                    egui::Label::new(
+                        egui::RichText::new(format!(
+                            "{} из {} — столько адресов открылось через этот профиль. {} — среднее время ответа открывшихся адресов (меньше — лучше).",
+                            score.ok,
+                            score.total,
+                            if score.ok > 0 { format!("{} мс", score.avg_ms) } else { "Время".to_string() }
+                        ))
+                        .font(theme::regular(13.0))
+                        .color(pal.on_surface_variant),
+                    )
+                    .wrap(),
+                );
+                ui.add_space(12.0);
+
+                egui::ScrollArea::vertical().max_height(300.0).auto_shrink([false, true]).show(ui, |ui| {
+                    if score.details.is_empty() {
+                        ui.label(
+                            egui::RichText::new("Подробности появятся после новой проверки (автоподбор).")
+                                .font(theme::regular(13.0))
+                                .color(pal.on_surface_variant),
+                        );
+                    }
+                    for d in &score.details {
+                        let host = d
+                            .url
+                            .trim_start_matches("https://")
+                            .trim_start_matches("http://")
+                            .trim_end_matches('/')
+                            .to_string();
+                        ui.horizontal(|ui| {
+                            let (r, _) = ui.allocate_exact_size(vec2(20.0, 20.0), Sense::hover());
+                            if d.ms.is_some() {
+                                ui.painter().circle_filled(r.center(), 10.0, pal.success_container);
+                                widgets::paint_icon(ui, Icon::Check, r.shrink(3.0), pal.on_success_container);
+                            } else {
+                                ui.painter().circle_filled(r.center(), 10.0, pal.error_container);
+                                let c = r.center();
+                                let k = 4.0;
+                                let s = Stroke::new(2.0, pal.on_error_container);
+                                ui.painter().line_segment([c + vec2(-k, -k), c + vec2(k, k)], s);
+                                ui.painter().line_segment([c + vec2(-k, k), c + vec2(k, -k)], s);
+                            }
+                            ui.vertical(|ui| {
+                                ui.spacing_mut().item_spacing.y = 0.0;
+                                ui.label(egui::RichText::new(&host).font(theme::semibold(14.0)).color(pal.on_surface));
+                                let (txt, col) = match (&d.ms, &d.error) {
+                                    (Some(ms), _) => (format!("открылся за {ms} мс"), pal.on_surface_variant),
+                                    (None, Some(e)) => (e.clone(), pal.error),
+                                    _ => ("не открылся".to_string(), pal.error),
+                                };
+                                ui.add(egui::Label::new(egui::RichText::new(txt).font(theme::regular(12.0)).color(col)).wrap());
+                            });
+                        });
+                        ui.add_space(6.0);
+                    }
+                });
+
+                ui.add_space(12.0);
+                ui.horizontal(|ui| {
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        let can = !self.is_busy() && score.ok > 0;
+                        if widgets::button(ui, pal, ButtonKind::Filled, None, "Подключить", can).clicked() {
+                            connect = true;
+                        }
+                        if widgets::button(ui, pal, ButtonKind::Text, None, "Закрыть", true).clicked() {
+                            close = true;
+                        }
+                    });
+                });
+            });
+        if modal.should_close() || close {
+            self.details_for = None;
+        }
+        if connect {
+            self.details_for = None;
+            self.cfg.selected_profile = Some(id);
+            self.cfg.save();
+            self.connect();
         }
     }
 
@@ -1194,6 +1321,7 @@ impl eframe::App for ZapretApp {
                 });
             });
         });
+        self.details_dialog(ui, &pal);
         self.snackbar(ui, &pal);
     }
 

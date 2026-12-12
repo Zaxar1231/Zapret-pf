@@ -7,7 +7,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use crate::config::{GameFilter, TestScore, YoutubeWs};
+use crate::config::{GameFilter, TargetResult, TestScore, YoutubeWs};
 use crate::paths;
 use crate::profiles::Profile;
 use crate::zapret;
@@ -48,35 +48,75 @@ pub fn targets() -> Vec<String> {
     v
 }
 
-fn check_target(url: &str, limit: u64) -> Option<Duration> {
+/// Понятная причина ошибки запроса.
+fn describe_error(e: &reqwest::Error) -> String {
+    let mut text = e.to_string();
+    let mut src: Option<&dyn std::error::Error> = std::error::Error::source(e);
+    while let Some(s) = src {
+        text.push(' ');
+        text.push_str(&s.to_string());
+        src = s.source();
+    }
+    let t = text.to_lowercase();
+    if e.is_timeout() || t.contains("timed out") {
+        "нет ответа (таймаут) — похоже на блокировку".into()
+    } else if t.contains("reset") || t.contains("10054") || t.contains("aborted") {
+        "соединение сброшено — блокировка DPI".into()
+    } else if t.contains("certificate") || t.contains("tls") || t.contains("ssl") || t.contains("handshake") {
+        "ошибка TLS — подмена сертификата или блокировка".into()
+    } else if t.contains("dns") || t.contains("resolve") || t.contains("11001") || t.contains("no such host") {
+        "не удалось найти адрес (DNS)".into()
+    } else if e.is_connect() {
+        "не удалось подключиться".into()
+    } else {
+        let mut s = e.to_string();
+        s.truncate(120);
+        s
+    }
+}
+
+fn check_target(url: &str, limit: u64) -> Result<Duration, String> {
     let client = reqwest::blocking::Client::builder()
         .timeout(Duration::from_millis(4000))
         .connect_timeout(Duration::from_millis(2500))
         .pool_max_idle_per_host(0)
         .user_agent("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/130 Safari/537.36")
         .build()
-        .ok()?;
+        .map_err(|e| e.to_string())?;
     let t = Instant::now();
-    let resp = client.get(url).send().ok()?;
+    let resp = client.get(url).send().map_err(|e| describe_error(&e))?;
     let mut buf = Vec::new();
-    resp.take(limit).read_to_end(&mut buf).ok()?;
-    Some(t.elapsed())
+    match resp.take(limit).read_to_end(&mut buf) {
+        Ok(_) => Ok(t.elapsed()),
+        Err(e) if e.kind() == std::io::ErrorKind::TimedOut || e.to_string().to_lowercase().contains("timed out") => {
+            Err(format!("загрузка зависла после {} КБ — блокировка по объёму", buf.len() / 1024))
+        }
+        Err(_) => Err(format!("обрыв при загрузке после {} КБ", buf.len() / 1024)),
+    }
 }
 
-/// Проверка всех целей параллельно при уже запущенном (или не запущенном) winws.
+/// Проверка всех целей параллельно при уже запущенном (или не запущенном) движке.
 pub fn check_all(targets: &[String]) -> TestScore {
     check_all_limited(targets, 64 * 1024)
 }
 
 /// То же, но с ограничением объёма скачивания на цель (для фоновых проверок).
 pub fn check_all_limited(targets: &[String], limit: u64) -> TestScore {
-    let results: Vec<Option<Duration>> = std::thread::scope(|s| {
+    let results: Vec<Result<Duration, String>> = std::thread::scope(|s| {
         let hs: Vec<_> = targets.iter().map(|t| s.spawn(move || check_target(t, limit))).collect();
-        hs.into_iter().map(|h| h.join().ok().flatten()).collect()
+        hs.into_iter().map(|h| h.join().unwrap_or_else(|_| Err("ошибка проверки".into()))).collect()
     });
-    let ok: Vec<Duration> = results.iter().flatten().copied().collect();
+    let ok: Vec<Duration> = results.iter().filter_map(|r| r.as_ref().ok()).copied().collect();
     let avg_ms = if ok.is_empty() { 0 } else { ok.iter().map(|d| d.as_millis() as u64).sum::<u64>() / ok.len() as u64 };
-    TestScore { ok: ok.len(), total: targets.len(), avg_ms }
+    let details = targets
+        .iter()
+        .zip(results)
+        .map(|(url, r)| match r {
+            Ok(d) => TargetResult { url: url.clone(), ms: Some(d.as_millis() as u64), error: None },
+            Err(e) => TargetResult { url: url.clone(), ms: None, error: Some(e) },
+        })
+        .collect();
+    TestScore { ok: ok.len(), total: targets.len(), avg_ms, details }
 }
 
 pub enum TestEvent {
@@ -149,7 +189,12 @@ pub fn run_auto_select(
                 zapret::kill_child(child);
                 s
             }
-            Err(_) => TestScore { ok: 0, total: targets.len(), avg_ms: 0 },
+            Err(e) => TestScore {
+                ok: 0,
+                total: targets.len(),
+                avg_ms: 0,
+                details: vec![TargetResult { url: "Запуск профиля".into(), ms: None, error: Some(e) }],
+            },
         };
         if best.as_ref().map(|(_, b)| better(&score, b)).unwrap_or(score.ok > 0) {
             best = Some((p.id.clone(), score.clone()));

@@ -134,6 +134,18 @@ pub struct TestScore {
     pub ok: usize,
     pub total: usize,
     pub avg_ms: u64,
+    /// Результат по каждому адресу (для окна с подробностями).
+    #[serde(default)]
+    pub details: Vec<TargetResult>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, Default, PartialEq)]
+pub struct TargetResult {
+    pub url: String,
+    /// Время ответа, если адрес открылся.
+    pub ms: Option<u64>,
+    /// Причина неудачи, если не открылся.
+    pub error: Option<String>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
