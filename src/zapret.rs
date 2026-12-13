@@ -118,7 +118,7 @@ pub fn start(profile: &Profile, game: GameFilter, yt: YoutubeWs) -> Result<(), S
     if is_running() {
         stop();
     }
-    spawn(profile, game, yt, Duration::from_millis(1500)).map(drop)
+    spawn(profile, game, yt, Duration::from_millis(700)).map(drop)
 }
 
 /// Локальная версия zapret — из строки `set "LOCAL_VERSION=x.y.z"` в service.bat.

@@ -3,6 +3,7 @@
 mod app;
 mod config;
 mod icon;
+mod notify;
 mod paths;
 mod profiles;
 mod sys;

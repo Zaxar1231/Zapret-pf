@@ -198,7 +198,8 @@ fn key_services_ok(score: &TestScore) -> bool {
 pub enum TestEvent {
     Progress { index: usize, total: usize, profile: String },
     Result { profile: String, score: TestScore },
-    Done { best: Option<String>, cancelled: bool },
+    /// `running` — движок с лучшим профилем оставлен запущенным: переподключаться не нужно.
+    Done { best: Option<String>, cancelled: bool, running: bool },
     Error(String),
 }
 
@@ -240,30 +241,31 @@ pub fn run_auto_select(
     let targets = targets();
     if stop_at_first_healthy && !internet_available() {
         emit(TestEvent::Error("Нет подключения к интернету".into()));
-        emit(TestEvent::Done { best: None, cancelled: true });
+        emit(TestEvent::Done { best: None, cancelled: true, running: false });
         return;
     }
     zapret::stop();
     // проверки и netsh — один раз, а не перед каждым профилем
     if let Err(e) = zapret::prepare() {
         emit(TestEvent::Error(e));
-        emit(TestEvent::Done { best: None, cancelled: true });
+        emit(TestEvent::Done { best: None, cancelled: true, running: false });
         return;
     }
     let mut best: Option<(String, TestScore)> = None;
     let total = profiles.len();
     for (i, p) in profiles.iter().enumerate() {
         if cancel.load(Ordering::Relaxed) {
-            emit(TestEvent::Done { best: best.map(|b| b.0), cancelled: true });
+            emit(TestEvent::Done { best: best.map(|b| b.0), cancelled: true, running: false });
             return;
         }
         emit(TestEvent::Progress { index: i, total, profile: p.id.clone() });
         // WinDivert поднимается за доли секунды; упавший профиль ловим за это же время
         let need = best.as_ref().map(|(_, b)| b.ok.max(1));
+        let mut alive = None;
         let score = match zapret::spawn(p, game, yt, Duration::from_millis(350)) {
             Ok(child) => {
                 let s = run_checks(&targets, 64 * 1024, FAST, need);
-                zapret::kill_child(child);
+                alive = Some(child);
                 s
             }
             Err(e) => TestScore {
@@ -277,15 +279,26 @@ pub fn run_auto_select(
             best = Some((p.id.clone(), score.clone()));
         }
         emit(TestEvent::Result { profile: p.id.clone(), score: score.clone() });
-        // всё открылось или полностью работают Discord и YouTube — берём, дальше не ищем
-        if (score.ok == score.total && score.total > 0) || (key_services_ok(&score) && healthy(&score)) {
-            break;
+        // всё открылось или полностью работают Discord и YouTube — берём, дальше не ищем;
+        // аварийный режим: годится любой профиль, где хоть что-то открывается у обоих сервисов
+        let good = (score.ok == score.total && score.total > 0)
+            || key_services_ok(&score)
+            || (stop_at_first_healthy && healthy(&score) && !key_service_dead(&score));
+        let is_best = best.as_ref().is_some_and(|(id, _)| id == &p.id);
+        if good && is_best && !cancel.load(Ordering::Relaxed) {
+            // движок уже работает с этим профилем — просто оставляем его
+            drop(alive);
+            emit(TestEvent::Done { best: Some(p.id.clone()), cancelled: false, running: true });
+            return;
         }
-        if stop_at_first_healthy && healthy(&score) {
+        if let Some(child) = alive {
+            zapret::kill_child(child);
+        }
+        if good {
             break;
         }
     }
-    emit(TestEvent::Done { best: best.map(|b| b.0), cancelled: false });
+    emit(TestEvent::Done { best: best.map(|b| b.0), cancelled: false, running: false });
 }
 
 #[cfg(test)]

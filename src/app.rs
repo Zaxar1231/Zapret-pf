@@ -73,6 +73,20 @@ pub struct ZapretApp {
     health_failures: u32,
     crash_times: Vec<Instant>,
     failover_from: Option<String>,
+    /// Когда текущий профиль проверялся в последний раз.
+    last_checked: Option<Instant>,
+    /// Последняя проверка не нашла интернета вовсе.
+    offline: bool,
+    /// Показывать все профили, а не только лучшие.
+    show_all: bool,
+    /// Порядок компактного списка; во время подбора не меняется, чтобы строки не прыгали.
+    compact_order: Vec<usize>,
+    /// После неудачного аварийного подбора не повторять его какое-то время.
+    failover_pause_until: Option<Instant>,
+    /// Следующая проверка — первая после подключения.
+    first_check: bool,
+    /// Окно на переднем плане (иначе важные события дублируются уведомлением).
+    focused: bool,
     // трей
     #[cfg(windows)]
     tray: Option<crate::tray::Tray>,
@@ -87,7 +101,11 @@ pub struct ZapretApp {
 }
 
 /// Как часто проверять, что текущий профиль ещё работает.
-const HEALTH_INTERVAL: Duration = Duration::from_secs(180);
+const HEALTH_INTERVAL: Duration = Duration::from_secs(60);
+/// Первая проверка после подключения: сразу видно, что профиль действительно работает.
+const FIRST_CHECK: Duration = Duration::from_secs(4);
+/// Повторная проверка после сбоя, прежде чем переключаться.
+const RECHECK: Duration = Duration::from_secs(15);
 
 impl ZapretApp {
     pub fn new(cc: &eframe::CreationContext<'_>, autostart: bool, instance: Option<std::net::TcpListener>) -> Self {
@@ -121,6 +139,13 @@ impl ZapretApp {
             health_failures: 0,
             crash_times: Vec::new(),
             failover_from: None,
+            last_checked: None,
+            offline: false,
+            show_all: false,
+            compact_order: Vec::new(),
+            failover_pause_until: None,
+            first_check: false,
+            focused: true,
             #[cfg(windows)]
             tray: None,
             #[cfg(windows)]
@@ -153,6 +178,7 @@ impl ZapretApp {
         app.cfg.autostart = sys::autostart_enabled();
 
         app.spawn_status_poll();
+        std::thread::spawn(crate::notify::register);
         if let Some(l) = instance {
             let ctx = cc.egui_ctx.clone();
             let frames = app.frames.clone();
@@ -199,6 +225,16 @@ impl ZapretApp {
         self.snackbar = Some((s.into(), Instant::now()));
     }
 
+    /// Важное событие: в окне — снекбар, а если окно свёрнуто или в трее —
+    /// ещё и уведомление Windows.
+    fn alert(&mut self, s: impl Into<String>) {
+        let s = s.into();
+        if !self.focused {
+            crate::notify::show("Zapret PF", &s);
+        }
+        self.notify(s);
+    }
+
     fn selected(&self) -> Option<&Profile> {
         let id = self.cfg.selected_profile.as_ref()?;
         self.profiles.iter().find(|p| &p.id == id)
@@ -215,6 +251,24 @@ impl ZapretApp {
             }
         }
         best.map(|(k, _)| k.clone())
+    }
+
+    /// Следующая проверка текущего профиля — через `after`.
+    fn schedule_health(&mut self, after: Duration) {
+        let back = HEALTH_INTERVAL.saturating_sub(after);
+        self.last_health = Instant::now().checked_sub(back).unwrap_or_else(Instant::now);
+    }
+
+    /// Кнопка питания: если ещё ни один профиль не проверялся — сначала быстрый подбор.
+    fn power_on(&mut self) {
+        let known = self.cfg.scores.iter().any(|(id, s)| s.ok > 0 && self.profiles.iter().any(|p| &p.id == id));
+        // выбранный профиль в прошлый раз не открыл Discord или YouTube — сразу ищем другой
+        let dead = self.cfg.selected_profile.as_ref().and_then(|id| self.cfg.scores.get(id)).is_some_and(tester::key_service_dead);
+        if self.selected().is_none() || !known || (dead && self.cfg.auto_switch) {
+            self.auto_select(false);
+        } else {
+            self.connect();
+        }
     }
 
     fn is_busy(&self) -> bool {
@@ -271,6 +325,31 @@ impl ZapretApp {
         });
     }
 
+    /// Подключение состоялось (движком из `connect` или оставленным после подбора).
+    fn on_connected(&mut self) {
+        self.connected = true;
+        self.connected_since = Some(Instant::now());
+        // сразу убеждаемся, что профиль действительно открывает сайты
+        self.schedule_health(FIRST_CHECK);
+        self.last_checked = None;
+        self.first_check = true;
+        self.health_failures = 0;
+        self.offline = false;
+    }
+
+    /// После подбора: движок уже работает с лучшим профилем — только отмечаем это.
+    fn connect_or_keep(&mut self, running: bool) {
+        if running {
+            self.on_connected();
+            // профиль только что проверен — повторная первая проверка не нужна
+            self.first_check = false;
+            self.last_checked = Some(Instant::now());
+            self.schedule_health(HEALTH_INTERVAL);
+        } else {
+            self.connect();
+        }
+    }
+
     fn disconnect(&mut self) {
         self.busy = Busy::Disconnecting;
         self.pause_poll.store(true, Ordering::Relaxed);
@@ -289,7 +368,7 @@ impl ZapretApp {
                 if self.connected {
                     self.disconnect()
                 } else {
-                    self.connect()
+                    self.power_on()
                 }
             }
             _ => {}
@@ -351,7 +430,7 @@ impl ZapretApp {
 
     /// Периодическая проверка: работает ли ещё текущий профиль.
     fn maybe_health_check(&mut self) {
-        if !self.cfg.auto_switch || !self.connected || self.is_busy() || self.health_running {
+        if !self.connected || self.is_busy() || self.health_running {
             return;
         }
         if self.last_health.elapsed() < HEALTH_INTERVAL {
@@ -407,11 +486,11 @@ impl ZapretApp {
                             self.crash_times.retain(|t| t.elapsed() < Duration::from_secs(600));
                             self.crash_times.push(Instant::now());
                             if self.crash_times.len() <= 2 {
-                                self.notify("Движок zapret неожиданно завершился — перезапускаю");
+                                self.alert("Движок zapret неожиданно завершился — перезапускаю");
                                 self.connect();
                             } else {
                                 self.crash_times.clear();
-                                self.notify("Профиль постоянно падает — ищу другой");
+                                self.alert("Профиль постоянно падает — ищу другой");
                                 self.auto_select(true);
                             }
                         }
@@ -423,21 +502,30 @@ impl ZapretApp {
                     if !self.connected || self.is_busy() {
                         continue;
                     }
-                    if tester::healthy(&score) && !tester::key_service_dead(&score) {
+                    self.last_checked = Some(Instant::now());
+                    self.offline = !net;
+                    let first = std::mem::take(&mut self.first_check);
+                    if !net {
+                        // интернета нет совсем — профиль не виноват, ждём
                         self.health_failures = 0;
-                        if let Some(id) = self.cfg.selected_profile.clone() {
-                            self.cfg.scores.insert(id, score);
-                        }
-                    } else if net && tester::key_service_dead(&score) {
-                        // переключаемся, только если Discord или YouTube не открываются вовсе:
-                        // частичные сбои не стоят обрыва звонка
+                        self.schedule_health(RECHECK);
+                        continue;
+                    }
+                    if let Some(id) = self.cfg.selected_profile.clone() {
+                        self.cfg.scores.insert(id, score.clone());
+                    }
+                    if !tester::key_service_dead(&score) {
+                        self.health_failures = 0;
+                    } else if self.cfg.auto_switch && self.failover_pause_until.is_none_or(|t| Instant::now() >= t) {
+                        // Discord или YouTube не открываются вовсе. Частичные сбои
+                        // не стоят переключения: каждый перезапуск рвёт звонки.
                         self.health_failures += 1;
-                        if self.health_failures >= 3 {
-                            self.notify("Текущий профиль перестал работать — ищу другой");
+                        // не заработал сразу после подключения — ждать нечего
+                        if self.health_failures >= 2 || first {
+                            self.alert("Текущий профиль перестал работать — ищу другой");
                             self.auto_select(true);
                         } else {
-                            // перепроверим через минуту, чтобы не реагировать на случайный сбой
-                            self.last_health = Instant::now() - HEALTH_INTERVAL + Duration::from_secs(60);
+                            self.schedule_health(RECHECK);
                         }
                     }
                 }
@@ -445,13 +533,7 @@ impl ZapretApp {
                     self.busy = Busy::None;
                     self.pause_poll.store(false, Ordering::Relaxed);
                     match r {
-                        Ok(_) => {
-                            self.connected = true;
-                            self.connected_since = Some(Instant::now());
-                            // первая проверка — примерно через минуту после подключения
-                            self.last_health = Instant::now() - HEALTH_INTERVAL + Duration::from_secs(60);
-                            self.health_failures = 0;
-                        }
+                        Ok(_) => self.on_connected(),
                         Err(e) => {
                             self.connected = false;
                             self.connected_since = None;
@@ -475,7 +557,7 @@ impl ZapretApp {
                         self.cfg.scores.insert(profile, score);
                     }
                     TestEvent::Error(e) => self.notify(e),
-                    TestEvent::Done { best, cancelled } => {
+                    TestEvent::Done { best, cancelled, running } => {
                         let failover = matches!(self.busy, Busy::Testing { auto: true, .. });
                         self.busy = Busy::None;
                         self.pause_poll.store(false, Ordering::Relaxed);
@@ -484,22 +566,24 @@ impl ZapretApp {
                         let from = self.failover_from.take();
                         match best {
                             Some(b) if failover => {
+                                self.failover_pause_until = None;
                                 let title = profiles::short_title(&b);
                                 let old = from.as_deref().map(profiles::short_title).unwrap_or_default();
                                 self.cfg.selected_profile = Some(b);
                                 let from = from.clone();
                                 if from.as_deref() == self.cfg.selected_profile.as_deref() {
-                                    self.notify(format!("Профиль {title} снова работает"));
+                                    self.alert(format!("Профиль {title} снова работает"));
                                 } else {
-                                    self.notify(format!("Профиль {old} перестал работать — переключено на {title}"));
+                                    self.alert(format!("Профиль {old} перестал работать — переключено на {title}"));
                                 }
-                                self.connect();
+                                self.connect_or_keep(running);
                             }
                             None if failover => {
                                 // рабочего нет (или пропал интернет) — возвращаем прежний и ждём
                                 self.cfg.selected_profile = from.or(self.cfg.selected_profile.clone());
+                                self.failover_pause_until = Some(Instant::now() + Duration::from_secs(300));
                                 if !cancelled {
-                                    self.notify("Рабочий профиль не найден, повторю проверку позже");
+                                    self.alert("Рабочий профиль не найден, повторю поиск через 5 минут");
                                 }
                                 self.connect();
                             }
@@ -511,7 +595,7 @@ impl ZapretApp {
                                 } else {
                                     format!("Лучший профиль: {title}")
                                 });
-                                self.connect();
+                                self.connect_or_keep(running);
                             }
                             None if !cancelled => {
                                 self.notify("Ни один профиль не открыл сайты. Попробуйте обновить zapret или включить игровой фильтр.")
@@ -785,6 +869,7 @@ impl ZapretApp {
                         None => name,
                     }
                 }
+                _ if !self.cfg.scores.values().any(|s| s.ok > 0) => "Нажмите — рабочий профиль подберётся сам".into(),
                 _ => match self.selected() {
                     Some(p) => format!("Профиль: {}", p.title),
                     None => "Профиль не выбран".into(),
@@ -799,6 +884,11 @@ impl ZapretApp {
                 });
             }
 
+            if self.connected && !self.is_busy() {
+                ui.add_space(10.0);
+                self.status_card(ui, pal);
+            }
+
             ui.add_space(8.0);
             let label = if testing { "Остановить подбор" } else { "Автоподбор профиля" };
             let kind = if testing { ButtonKind::Outlined } else { ButtonKind::Tonal };
@@ -811,6 +901,67 @@ impl ZapretApp {
                 }
             }
         });
+    }
+
+    /// Живое состояние сервисов при подключении: «● Discord работает  ● YouTube работает».
+    fn status_card(&mut self, ui: &mut Ui, pal: &Palette) {
+        let score = self.cfg.selected_profile.as_ref().and_then(|id| self.cfg.scores.get(id)).cloned();
+        let svc = score.as_ref().map(tester::services).unwrap_or_default();
+        let checking = self.health_running || self.last_checked.is_none();
+        let w = ui.available_width().min(360.0);
+        let (rect, resp) = ui.allocate_exact_size(vec2(w, 64.0), Sense::click());
+        let radius = CornerRadius::same(16);
+        ui.painter().rect_filled(rect, radius, pal.surface_container);
+        widgets::state_layer(ui, &resp, rect, radius, pal.on_surface);
+
+        // верхняя строка — сервисы
+        let mut x = rect.left() + 16.0;
+        let y = rect.top() + 22.0;
+        if svc.is_empty() || (checking && self.last_checked.is_none()) {
+            widgets::text_at(ui, pos2(x, y), Align2::LEFT_CENTER, "Проверяю Discord и YouTube…", theme::semibold(14.0), pal.on_surface);
+        } else {
+            for (name, ok, total) in &svc {
+                let (word, col) = if ok == total {
+                    ("работает", pal.success)
+                } else if *ok > 0 {
+                    ("частично", pal.tertiary)
+                } else {
+                    ("не открывается", pal.error)
+                };
+                ui.painter().circle_filled(pos2(x + 4.0, y), 4.0, col);
+                x += 14.0;
+                let r = widgets::text_at(ui, pos2(x, y), Align2::LEFT_CENTER, name, theme::semibold(14.0), pal.on_surface);
+                x = r.right() + 5.0;
+                let r = widgets::text_at(ui, pos2(x, y), Align2::LEFT_CENTER, word, theme::regular(14.0), col);
+                x = r.right() + 18.0;
+            }
+        }
+
+        // нижняя строка — когда проверено и что дальше
+        let note = if self.offline {
+            "Нет интернета — жду, пока он появится".to_string()
+        } else if checking {
+            "Идёт проверка…".to_string()
+        } else if self.health_failures > 0 {
+            "Не отвечает — перепроверяю".to_string()
+        } else if let Some(t) = self.last_checked {
+            let s = t.elapsed().as_secs();
+            ui.ctx().request_repaint_after(Duration::from_secs(1));
+            let ago = if s < 5 { "только что".to_string() } else if s < 60 { format!("{s} с назад") } else { format!("{} мин назад", s / 60) };
+            format!("Проверено {ago} · нажмите, чтобы обновить")
+        } else {
+            String::new()
+        };
+        let note_col = if self.offline || self.health_failures > 0 { pal.error } else { pal.on_surface_variant };
+        widgets::text_at(ui, pos2(rect.left() + 16.0, rect.top() + 45.0), Align2::LEFT_CENTER, &note, theme::regular(12.0), note_col);
+        if checking {
+            ui.ctx().request_repaint_after(Duration::from_millis(250));
+        }
+
+        if resp.clicked() && !self.health_running {
+            self.schedule_health(Duration::ZERO);
+        }
+        resp.on_hover_cursor(egui::CursorIcon::PointingHand);
     }
 
     fn profile_list(&mut self, ui: &mut Ui, pal: &Palette) {
@@ -837,10 +988,43 @@ impl ZapretApp {
         let mut open_details: Option<String> = None;
         let locked = matches!(self.busy, Busy::Testing { .. } | Busy::UpdatingZapret(_) | Busy::UpdatingApp(_));
 
+        // компактный список: выбранный и лучшие по проверкам, остальное — по кнопке
+        const COMPACT: usize = 5;
+        let collapsible = self.profiles.len() > COMPACT + 1;
+        let stale = self.compact_order.iter().any(|&i| i >= self.profiles.len()) || self.compact_order.is_empty();
+        let visible: Vec<usize> = if self.show_all || !collapsible {
+            (0..self.profiles.len()).collect()
+        } else if locked && !stale {
+            let mut keep = self.compact_order.clone();
+            if let Some(i) = testing_now.as_deref().and_then(|id| self.profiles.iter().position(|p| p.id == id)) {
+                if !keep.contains(&i) {
+                    keep.push(i);
+                }
+            }
+            keep
+        } else {
+            let mut ranked: Vec<usize> = (0..self.profiles.len()).collect();
+            let score = |i: &usize| self.cfg.scores.get(&self.profiles[*i].id).cloned().unwrap_or_default();
+            // лучшие — вверху, непроверенные — следом, заведомо нерабочие — в конце
+            ranked.sort_by_key(|i| {
+                let s = score(i);
+                let failed = s.total > 0 && (s.ok == 0 || tester::key_service_dead(&s));
+                (failed, std::cmp::Reverse(s.ok), if s.ok > 0 { s.avg_ms } else { u64::MAX }, *i)
+            });
+            let mut keep: Vec<usize> = ranked.into_iter().take(COMPACT).collect();
+            if let Some(i) = selected.as_deref().and_then(|id| self.profiles.iter().position(|p| p.id == id)) {
+                if !keep.contains(&i) {
+                    keep.push(i);
+                }
+            }
+            self.compact_order = keep.clone();
+            keep
+        };
+
         egui::Frame::new().fill(pal.surface_container_low).corner_radius(CornerRadius::same(16)).inner_margin(egui::Margin::same(4)).show(ui, |ui| {
             ui.set_width(ui.available_width());
             ui.spacing_mut().item_spacing.y = 2.0;
-            for p in &self.profiles {
+            for p in visible.iter().map(|&i| &self.profiles[i]) {
                 let is_sel = selected.as_deref() == Some(&p.id);
                 let w = ui.available_width();
                 let (rect, resp) = ui.allocate_exact_size(vec2(w, 56.0), if locked { Sense::hover() } else { Sense::click() });
@@ -873,7 +1057,7 @@ impl ZapretApp {
                 }
                 let svc = score.map(tester::services).unwrap_or_default();
                 if svc.is_empty() {
-                    job.append(&format!("{}.bat", p.id), 0.0, fmt(pal.on_surface_variant, false));
+                    job.append("Ещё не проверялся", 0.0, fmt(pal.on_surface_variant, false));
                 } else {
                     for (i, (name, ok, total)) in svc.iter().enumerate() {
                         if i > 0 {
@@ -934,6 +1118,15 @@ impl ZapretApp {
                 }
             }
         });
+        if collapsible {
+            ui.add_space(4.0);
+            ui.vertical_centered(|ui| {
+                let label = if self.show_all { "Свернуть список".to_string() } else { format!("Все профили ({})", self.profiles.len()) };
+                if widgets::button(ui, pal, ButtonKind::Text, None, &label, true).clicked() {
+                    self.show_all = !self.show_all;
+                }
+            });
+        }
         if let Some(id) = open_details {
             self.details_for = Some(id);
         } else if let Some(id) = clicked {
@@ -1132,7 +1325,7 @@ impl ZapretApp {
             self.cfg.save();
         }
         let mut v = self.cfg.auto_switch;
-        Self::setting_row(ui, pal, "Автопереключение профиля", "Раз в 3 минуты проверять сайты и при сбое переключаться на рабочий профиль", |ui| {
+        Self::setting_row(ui, pal, "Автопереключение профиля", "Если Discord или YouTube перестали открываться, само переключиться на рабочий профиль", |ui| {
             widgets::switch(ui, pal, &mut v);
         });
         if v != self.cfg.auto_switch {
@@ -1322,12 +1515,13 @@ fn apply_theme_pref(ctx: &egui::Context, mode: ThemeMode) {
 impl eframe::App for ZapretApp {
     fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.frames.fetch_add(1, Ordering::Relaxed);
+        self.focused = ctx.input(|i| i.viewport().focused.unwrap_or(true));
         self.handle_messages(ctx);
         self.tray_logic(ctx);
         self.maybe_health_check();
-        if self.cfg.auto_switch && self.connected {
+        if self.connected {
             // logic() вызывается и при свёрнутом окне — будим его для проверок
-            ctx.request_repaint_after(Duration::from_secs(15));
+            ctx.request_repaint_after(Duration::from_secs(3));
         }
         if self.minimize_once {
             self.minimize_once = false;
@@ -1420,7 +1614,13 @@ impl ZapretApp {
                 Busy::Testing { .. } => "подбор профиля…".to_string(),
                 Busy::UpdatingZapret(_) | Busy::UpdatingApp(_) => "обновление…".to_string(),
                 Busy::None if self.connected => {
-                    format!("подключено · {}", self.selected().map(|p| p.title.clone()).unwrap_or_default())
+                    let mut s = format!("подключено · {}", self.selected().map(|p| p.title.clone()).unwrap_or_default());
+                    let score = self.cfg.selected_profile.as_ref().and_then(|id| self.cfg.scores.get(id));
+                    for (name, ok, total) in score.map(tester::services).unwrap_or_default() {
+                        let mark = if ok == total { "✓" } else if ok > 0 { "±" } else { "✗" };
+                        s.push_str(&format!(" · {name} {mark}"));
+                    }
+                    s
                 }
                 Busy::None => "не подключено".to_string(),
             };
