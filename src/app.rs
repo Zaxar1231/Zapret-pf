@@ -7,7 +7,7 @@ use std::time::{Duration, Instant};
 
 use egui::{pos2, vec2, Align, Align2, Color32, CornerRadius, Layout, Rect, Sense, Stroke, StrokeKind, Theme, Ui};
 
-use crate::config::{Config, GameFilter, TestScore, ThemeMode, YoutubeWs};
+use crate::config::{Config, GameFilter, Goal, TestScore, ThemeMode, YoutubeWs};
 use crate::zsettings::{self, FakeSlot, IpsetMode};
 use crate::profiles::{self, Profile};
 use crate::theme::{self, Palette};
@@ -306,7 +306,7 @@ impl ZapretApp {
             if !self.profiles.iter().any(|p| &p.id == k) {
                 continue;
             }
-            if best.map(|(_, b)| tester::better(v, b)).unwrap_or(v.ok > 0) {
+            if best.map(|(_, b)| tester::better(v, b, self.cfg.goal)).unwrap_or(v.ok > 0) {
                 best = Some((k, v));
             }
         }
@@ -323,7 +323,7 @@ impl ZapretApp {
     fn power_on(&mut self) {
         let known = self.cfg.scores.iter().any(|(id, s)| s.ok > 0 && self.profiles.iter().any(|p| &p.id == id));
         // выбранный профиль в прошлый раз не открыл Discord или YouTube — сразу ищем другой
-        let dead = self.cfg.selected_profile.as_ref().and_then(|id| self.cfg.scores.get(id)).is_some_and(tester::key_service_dead);
+        let dead = self.cfg.selected_profile.as_ref().and_then(|id| self.cfg.scores.get(id)).is_some_and(|s| tester::key_service_dead(s, self.cfg.goal));
         if self.selected().is_none() || !known || (dead && self.cfg.auto_switch) {
             self.auto_select(false);
         } else {
@@ -480,9 +480,10 @@ impl ZapretApp {
         }
         self.busy = Busy::Testing { index: 0, total: profiles.len(), profile: String::new(), auto: failover };
         let opts = self.cfg.launch();
+        let goal = self.cfg.goal;
         let cancel = self.cancel.clone();
         self.bg(move |tx, ctx| {
-            tester::run_auto_select(profiles, opts, cancel, failover, |ev| Self::send(&tx, &ctx, Msg::Test(ev)));
+            tester::run_auto_select(profiles, opts, goal, cancel, failover, |ev| Self::send(&tx, &ctx, Msg::Test(ev)));
         });
     }
 
@@ -495,8 +496,9 @@ impl ZapretApp {
             return;
         }
         self.health_running = true;
-        self.bg(|tx, ctx| {
-            let score = tester::health_check();
+        let goal = self.cfg.goal;
+        self.bg(move |tx, ctx| {
+            let score = tester::health_check(goal);
             let net = tester::healthy(&score) || tester::internet_available();
             Self::send(&tx, &ctx, Msg::Health(score, net));
         });
@@ -572,7 +574,7 @@ impl ZapretApp {
                     if let Some(id) = self.cfg.selected_profile.clone() {
                         self.cfg.scores.insert(id, score.clone());
                     }
-                    if !tester::key_service_dead(&score) {
+                    if !tester::key_service_dead(&score, self.cfg.goal) {
                         self.health_failures = 0;
                     } else if self.cfg.auto_switch && self.failover_pause_until.is_none_or(|t| Instant::now() >= t) {
                         // Discord или YouTube не открываются вовсе. Частичные сбои
@@ -957,6 +959,8 @@ impl ZapretApp {
                 self.status_card(ui, pal);
             }
 
+            ui.add_space(12.0);
+            self.goal_picker(ui, pal, testing);
             ui.add_space(8.0);
             let label = if testing { "Остановить подбор" } else { "Автоподбор профиля" };
             let kind = if testing { ButtonKind::Outlined } else { ButtonKind::Tonal };
@@ -971,10 +975,33 @@ impl ZapretApp {
         });
     }
 
+    /// Что должно работать: подбор и автопереключение смотрят только на выбранное.
+    fn goal_picker(&mut self, ui: &mut Ui, pal: &Palette, testing: bool) {
+        let labels: Vec<&str> = Goal::ALL.iter().map(|g| g.short()).collect();
+        let cur = Goal::ALL.iter().position(|g| *g == self.cfg.goal).unwrap_or(0);
+        let w = ui.available_width().min(360.0);
+        ui.label(egui::RichText::new("Что должно работать").font(theme::regular(13.0)).color(pal.on_surface_variant));
+        ui.add_space(4.0);
+        ui.allocate_ui(vec2(w, 40.0), |ui| {
+            ui.add_enabled_ui(!testing, |ui| {
+                if let Some(i) = widgets::segmented(ui, pal, "goal", &labels, cur) {
+                    self.cfg.goal = Goal::ALL[i];
+                    self.cfg.save();
+                    if self.connected && !self.is_busy() {
+                        // карточка состояния сразу покажет нужный сервис
+                        self.schedule_health(Duration::ZERO);
+                    }
+                }
+            });
+        });
+    }
+
     /// Живое состояние сервисов при подключении: «● Discord работает  ● YouTube работает».
     fn status_card(&mut self, ui: &mut Ui, pal: &Palette) {
         let score = self.cfg.selected_profile.as_ref().and_then(|id| self.cfg.scores.get(id)).cloned();
-        let svc = score.as_ref().map(tester::services).unwrap_or_default();
+        let goal = self.cfg.goal;
+        let mut svc = score.as_ref().map(tester::services).unwrap_or_default();
+        svc.retain(|(name, ..)| goal.wants(name));
         let checking = self.health_running || self.last_checked.is_none();
         let w = ui.available_width().min(360.0);
         let (rect, resp) = ui.allocate_exact_size(vec2(w, 64.0), Sense::click());
@@ -986,7 +1013,7 @@ impl ZapretApp {
         let mut x = rect.left() + 16.0;
         let y = rect.top() + 22.0;
         if svc.is_empty() || (checking && self.last_checked.is_none()) {
-            widgets::text_at(ui, pos2(x, y), Align2::LEFT_CENTER, "Проверяю Discord и YouTube…", theme::semibold(14.0), pal.on_surface);
+            widgets::text_at(ui, pos2(x, y), Align2::LEFT_CENTER, &format!("Проверяю {}…", goal.label()), theme::semibold(14.0), pal.on_surface);
         } else {
             for (name, ok, total) in &svc {
                 let (word, col) = if ok == total {
@@ -1076,7 +1103,7 @@ impl ZapretApp {
             // лучшие — вверху, непроверенные — следом, заведомо нерабочие — в конце
             ranked.sort_by_key(|i| {
                 let s = score(i);
-                let failed = s.total > 0 && (s.ok == 0 || tester::key_service_dead(&s));
+                let failed = s.total > 0 && (s.ok == 0 || tester::key_service_dead(&s, self.cfg.goal));
                 (failed, std::cmp::Reverse(s.ok), if s.ok > 0 { s.avg_ms } else { u64::MAX }, *i)
             });
             let mut keep: Vec<usize> = ranked.into_iter().take(COMPACT).collect();
@@ -1787,7 +1814,7 @@ impl ZapretApp {
             self.cfg.save();
         }
         let mut v = self.cfg.auto_switch;
-        Self::setting_row(ui, pal, "Автопереключение профиля", "Если Discord или YouTube перестали открываться, само переключиться на рабочий профиль", |ui| {
+        Self::setting_row(ui, pal, "Автопереключение профиля", "Если нужный сервис перестал открываться, само переключиться на рабочий профиль", |ui| {
             widgets::switch(ui, pal, &mut v);
         });
         if v != self.cfg.auto_switch {

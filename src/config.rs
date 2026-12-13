@@ -37,6 +37,45 @@ impl GameFilter {
     }
 }
 
+/// Для чего подбирать профиль: только Discord, только YouTube или для обоих.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub enum Goal {
+    #[default]
+    Both,
+    Discord,
+    YouTube,
+}
+
+impl Goal {
+    pub const ALL: [Goal; 3] = [Goal::Both, Goal::Discord, Goal::YouTube];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Goal::Both => "Discord и YouTube",
+            Goal::Discord => "Discord",
+            Goal::YouTube => "YouTube",
+        }
+    }
+
+    /// Подпись для переключателя.
+    pub fn short(self) -> &'static str {
+        match self {
+            Goal::Both => "Оба",
+            Goal::Discord => "Discord",
+            Goal::YouTube => "YouTube",
+        }
+    }
+
+    /// Нужен ли этот сервис ("Discord" / "YouTube").
+    pub fn wants(self, service: &str) -> bool {
+        match self {
+            Goal::Both => true,
+            Goal::Discord => service == "Discord",
+            Goal::YouTube => service == "YouTube",
+        }
+    }
+}
+
 /// Режим YouTube WS из zapret 2.x (`utils\youtube_ws.enabled` в service.bat).
 /// По умолчанию в zapret 2.0 включён `ws-disorder`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, Default)]
@@ -200,6 +239,8 @@ pub struct Config {
     pub game_udp: String,
     /// Исправление «бесконечного подключения к RTC» в Discord (issue #18993).
     pub voice_fix: bool,
+    /// Для чего подбирать профиль и следить за подключением.
+    pub goal: Goal,
     pub autostart: bool,
     pub autoconnect: bool,
     pub check_updates: bool,
@@ -220,6 +261,7 @@ impl Default for Config {
             game_tcp: DEFAULT_PORTS.into(),
             game_udp: DEFAULT_PORTS.into(),
             voice_fix: true,
+            goal: Goal::Both,
             autostart: false,
             autoconnect: true,
             check_updates: true,

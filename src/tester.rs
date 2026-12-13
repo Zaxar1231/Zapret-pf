@@ -7,7 +7,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use crate::config::{LaunchOpts, TargetResult, TestScore};
+use crate::config::{Goal, LaunchOpts, TargetResult, TestScore};
 use crate::paths;
 use crate::profiles::Profile;
 use crate::zapret;
@@ -53,6 +53,16 @@ pub fn targets() -> Vec<String> {
         }
     }
     v
+}
+
+/// Цели для выбранной задачи: для «только Discord» не тратим время на YouTube и наоборот.
+pub fn targets_for(goal: Goal) -> Vec<String> {
+    let all = targets();
+    if goal == Goal::Both {
+        return all;
+    }
+    let v: Vec<String> = all.iter().filter(|u| service_of(u).is_some_and(|s| goal.wants(s))).cloned().collect();
+    if v.is_empty() { all } else { v }
 }
 
 /// Сервер картинок и вложений Discord.
@@ -198,12 +208,18 @@ pub fn services(score: &TestScore) -> Vec<(&'static str, usize, usize)> {
 /// Discord и YouTube открываются полностью.
 /// Профиль явно сломан: Discord или YouTube не открываются совсем.
 /// Только в этом случае имеет смысл переключаться — каждый перезапуск рвёт звонки.
-pub fn key_service_dead(score: &TestScore) -> bool {
-    services(score).iter().any(|(_, ok, _)| *ok == 0)
+pub fn key_service_dead(score: &TestScore, goal: Goal) -> bool {
+    services(score).iter().any(|(name, ok, _)| goal.wants(name) && *ok == 0)
 }
 
-fn key_services_ok(score: &TestScore) -> bool {
-    let s = services(score);
+/// Сколько адресов нужных сервисов открылось.
+pub fn goal_ok(score: &TestScore, goal: Goal) -> usize {
+    services(score).iter().filter(|(name, ..)| goal.wants(name)).map(|(_, ok, _)| ok).sum()
+}
+
+/// Нужные сервисы открываются полностью.
+pub fn key_services_ok(score: &TestScore, goal: Goal) -> bool {
+    let s: Vec<_> = services(score).into_iter().filter(|(name, ..)| goal.wants(name)).collect();
     !s.is_empty() && s.iter().all(|(_, ok, total)| ok == total)
 }
 
@@ -231,12 +247,19 @@ pub fn internet_available() -> bool {
 }
 
 /// Фоновая проверка текущего подключения (до 20 КБ на цель — экономно по трафику).
-pub fn health_check() -> TestScore {
-    check_all_limited(&targets(), 20 * 1024)
+pub fn health_check(goal: Goal) -> TestScore {
+    check_all_limited(&targets_for(goal), 20 * 1024)
 }
 
 /// Лучший профиль: больше всего успешных проверок, при равенстве — быстрее.
-pub fn better(a: &TestScore, b: &TestScore) -> bool {
+/// Для одного сервиса сначала сравниваем, сколько его адресов открылось.
+pub fn better(a: &TestScore, b: &TestScore, goal: Goal) -> bool {
+    if goal != Goal::Both {
+        let (ga, gb) = (goal_ok(a, goal), goal_ok(b, goal));
+        if ga != gb {
+            return ga > gb;
+        }
+    }
     a.ok > b.ok || (a.ok == b.ok && a.ok > 0 && a.avg_ms < b.avg_ms)
 }
 
@@ -245,11 +268,12 @@ pub fn better(a: &TestScore, b: &TestScore) -> bool {
 pub fn run_auto_select(
     profiles: Vec<Profile>,
     opts: LaunchOpts,
+    goal: Goal,
     cancel: Arc<AtomicBool>,
     stop_at_first_healthy: bool,
     mut emit: impl FnMut(TestEvent),
 ) {
-    let targets = targets();
+    let targets = targets_for(goal);
     if stop_at_first_healthy && !internet_available() {
         emit(TestEvent::Error("Нет подключения к интернету".into()));
         emit(TestEvent::Done { best: None, cancelled: true, running: false });
@@ -286,15 +310,15 @@ pub fn run_auto_select(
                 details: vec![TargetResult { url: "Запуск профиля".into(), ms: None, error: Some(e) }],
             },
         };
-        if best.as_ref().map(|(_, b)| better(&score, b)).unwrap_or(score.ok > 0) {
+        if best.as_ref().map(|(_, b)| better(&score, b, goal)).unwrap_or(score.ok > 0) {
             best = Some((p.id.clone(), score.clone()));
         }
         emit(TestEvent::Result { profile: p.id.clone(), score: score.clone() });
         // всё открылось или полностью работают Discord и YouTube — берём, дальше не ищем;
         // аварийный режим: годится любой профиль, где хоть что-то открывается у обоих сервисов
         let good = (score.ok == score.total && score.total > 0)
-            || key_services_ok(&score)
-            || (stop_at_first_healthy && healthy(&score) && !key_service_dead(&score));
+            || key_services_ok(&score, goal)
+            || (stop_at_first_healthy && healthy(&score) && !key_service_dead(&score, goal));
         let is_best = best.as_ref().is_some_and(|(id, _)| id == &p.id);
         if good && is_best && !cancel.load(Ordering::Relaxed) {
             // движок уже работает с этим профилем — просто оставляем его
@@ -350,6 +374,8 @@ mod tests {
             ],
         };
         assert_eq!(services(&s), vec![("Discord", 1, 1), ("YouTube", 1, 2)]);
-        assert!(!key_services_ok(&s));
+        assert!(!key_services_ok(&s, Goal::Both));
+        assert!(key_services_ok(&s, Goal::Discord));
+        assert!(!key_services_ok(&s, Goal::YouTube));
     }
 }
