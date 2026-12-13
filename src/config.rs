@@ -26,13 +26,13 @@ impl GameFilter {
 
     /// Значения %GameFilterTCP% / %GameFilterUDP% как в service.bat
     /// ("12" — заглушка, когда фильтр выключен).
-    pub fn ports(self) -> (&'static str, &'static str) {
-        const R: &str = "1024-65535";
+    pub fn ports(self, tcp: &str, udp: &str) -> (String, String) {
+        let off = "12".to_string();
         match self {
-            GameFilter::Off => ("12", "12"),
-            GameFilter::Tcp => (R, "12"),
-            GameFilter::Udp => ("12", R),
-            GameFilter::All => (R, R),
+            GameFilter::Off => (off.clone(), off),
+            GameFilter::Tcp => (tcp.to_string(), off),
+            GameFilter::Udp => (off, udp.to_string()),
+            GameFilter::All => (tcp.to_string(), udp.to_string()),
         }
     }
 }
@@ -57,6 +57,16 @@ impl YoutubeWs {
             YoutubeWs::WsFake => "Fake",
             YoutubeWs::WsDisorder => "Disorder",
             YoutubeWs::WsDisorder2 => "Disorder 2",
+        }
+    }
+
+    /// Имя режима в `utils\youtube_ws.enabled`.
+    pub fn id(self) -> &'static str {
+        match self {
+            YoutubeWs::Disabled => "disabled",
+            YoutubeWs::WsFake => "ws-fake",
+            YoutubeWs::WsDisorder => "ws-disorder",
+            YoutubeWs::WsDisorder2 => "ws-disorder2",
         }
     }
 
@@ -110,6 +120,35 @@ impl YoutubeWs {
     }
 }
 
+/// Всё, что влияет на аргументы запуска движка (кроме самого профиля).
+#[derive(Clone, Debug, PartialEq)]
+pub struct LaunchOpts {
+    pub game: GameFilter,
+    pub game_tcp: String,
+    pub game_udp: String,
+    pub youtube_ws: YoutubeWs,
+    /// Голос Discord: порты 2053–8443 обходить тем же методом, что и 443.
+    pub voice_fix: bool,
+}
+
+impl Default for LaunchOpts {
+    fn default() -> Self {
+        Self {
+            game: GameFilter::Off,
+            game_tcp: DEFAULT_PORTS.into(),
+            game_udp: DEFAULT_PORTS.into(),
+            youtube_ws: YoutubeWs::WsDisorder,
+            voice_fix: true,
+        }
+    }
+}
+
+pub const DEFAULT_PORTS: &str = "1024-65535";
+
+fn default_ports() -> String {
+    DEFAULT_PORTS.into()
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, Default)]
 pub enum ThemeMode {
     #[default]
@@ -154,6 +193,13 @@ pub struct Config {
     pub selected_profile: Option<String>,
     pub game_filter: GameFilter,
     pub youtube_ws: YoutubeWs,
+    /// Порты игрового фильтра (как пункты 5–7 в меню Game Filter service.bat).
+    #[serde(default = "default_ports")]
+    pub game_tcp: String,
+    #[serde(default = "default_ports")]
+    pub game_udp: String,
+    /// Исправление «бесконечного подключения к RTC» в Discord (issue #18993).
+    pub voice_fix: bool,
     pub autostart: bool,
     pub autoconnect: bool,
     pub check_updates: bool,
@@ -171,6 +217,9 @@ impl Default for Config {
             selected_profile: None,
             game_filter: GameFilter::Off,
             youtube_ws: YoutubeWs::WsDisorder,
+            game_tcp: DEFAULT_PORTS.into(),
+            game_udp: DEFAULT_PORTS.into(),
+            voice_fix: true,
             autostart: false,
             autoconnect: true,
             check_updates: true,
@@ -189,6 +238,29 @@ impl Config {
             .ok()
             .and_then(|s| serde_json::from_str(&s).ok())
             .unwrap_or_default()
+    }
+
+    /// Настройки запуска движка.
+    pub fn launch(&self) -> LaunchOpts {
+        LaunchOpts {
+            game: self.game_filter,
+            game_tcp: self.game_tcp.clone(),
+            game_udp: self.game_udp.clone(),
+            youtube_ws: self.youtube_ws,
+            voice_fix: self.voice_fix,
+        }
+    }
+
+    /// Подхватывает настройки, сделанные через service.bat (файлы в `utils`).
+    pub fn sync_from_zapret(&mut self) {
+        if let Some((mode, tcp, udp)) = crate::zsettings::read_game_filter() {
+            self.game_filter = mode;
+            self.game_tcp = tcp;
+            self.game_udp = udp;
+        }
+        if let Some(yt) = crate::zsettings::read_youtube_ws() {
+            self.youtube_ws = yt;
+        }
     }
 
     pub fn save(&self) {

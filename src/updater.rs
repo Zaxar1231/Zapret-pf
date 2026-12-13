@@ -251,6 +251,20 @@ pub fn update_ipset() -> Result<(), String> {
     std::fs::write(paths::lists_dir().join("ipset-all.txt"), &body).map_err(|e| e.to_string())
 }
 
+/// Записи для hosts из zapret-discord-youtube (`.service/hosts`, пункт Update Hosts File).
+pub fn fetch_hosts() -> Result<String, String> {
+    let url = "https://raw.githubusercontent.com/Flowseal/zapret-discord-youtube/refs/heads/main/.service/hosts";
+    let r = client(10).get(url).send().map_err(|e| e.to_string())?;
+    if !r.status().is_success() {
+        return Err(format!("HTTP {}", r.status()));
+    }
+    let text = r.text().map_err(|e| e.to_string())?;
+    if !text.lines().any(|l| l.contains("discord")) {
+        return Err("неожиданное содержимое".into());
+    }
+    Ok(text)
+}
+
 // ---------------------------------------------------------------- app
 
 #[derive(Clone, Debug)]
@@ -342,17 +356,27 @@ mod install_tests {
         assert_eq!(std::fs::read_to_string(lists.join("list-general-user.txt")).unwrap(), "my.domain\n");
         let profiles = crate::profiles::load_profiles();
         assert!(profiles.len() > 5, "profiles: {}", profiles.len());
-        eprintln!("{:?}", profiles[0].resolved_args(crate::config::GameFilter::All, crate::config::YoutubeWs::WsDisorder));
+        eprintln!("{:?}", profiles[0].resolved_args(&crate::config::LaunchOpts { game: crate::config::GameFilter::All, ..Default::default() }));
         for p in &profiles {
-            let args = p.resolved_args(crate::config::GameFilter::Off, crate::config::YoutubeWs::WsDisorder);
+            let args = p.resolved_args(&crate::config::LaunchOpts::default());
             assert!(args.iter().all(|a| !a.contains('%')), "{}: {:?}", p.id, args);
             assert!(args.iter().any(|a| a == "--new"));
             // столько же блоков, сколько в самом .bat (без YouTube WS)
-            let off = p.resolved_args(crate::config::GameFilter::Off, crate::config::YoutubeWs::Disabled);
+            let off = p.resolved_args(&crate::config::LaunchOpts { youtube_ws: crate::config::YoutubeWs::Disabled, ..Default::default() });
             let text = std::fs::read_to_string(crate::paths::zapret_dir().join(format!("{}.bat", p.id))).unwrap();
             let in_bat = text.matches("--new").count();
             assert_eq!(off.iter().filter(|a| *a == "--new").count(), in_bat, "{}", p.id);
             assert!(off.last().unwrap().starts_with("--"), "{}: {:?}", p.id, off.last());
+            // исправление голоса Discord: блок Discord Media получает метод блока для 443
+            let plain = p.resolved_args(&crate::config::LaunchOpts { voice_fix: false, ..Default::default() });
+            let media = |v: &[String]| -> Vec<String> {
+                v.iter().skip_while(|a| *a != "--name=Discord Media").take_while(|a| *a != "--new").cloned().collect()
+            };
+            assert_eq!(args.len() - media(&args).len(), plain.len() - media(&plain).len(), "{}", p.id);
+            if !media(&plain).is_empty() {
+                assert_ne!(media(&args), media(&plain), "{}", p.id);
+                eprintln!("{}: {}", p.id, media(&args)[4..].join(" "));
+            }
         }
     }
 }

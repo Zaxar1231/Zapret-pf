@@ -7,7 +7,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use crate::config::{GameFilter, TargetResult, TestScore, YoutubeWs};
+use crate::config::{LaunchOpts, TargetResult, TestScore};
 use crate::paths;
 use crate::profiles::Profile;
 use crate::zapret;
@@ -45,11 +45,23 @@ pub fn targets() -> Vec<String> {
     if v.is_empty() {
         v = DEFAULT_TARGETS.iter().map(|s| s.to_string()).collect();
     }
-    // домен голосовых серверов Discord: без него «сайт открывается, а ГС не подключается»
-    if !v.iter().any(|u| u.contains("discord.media")) {
-        v.push(VOICE_TARGET.to_string());
+    // домен голосовых серверов Discord: без него «сайт открывается, а ГС не подключается»;
+    // сервер картинок: частая жалоба «Discord открывается, но картинки не грузятся»
+    for (needle, url) in [("discord.media", VOICE_TARGET), ("media.discordapp.net", MEDIA_TARGET)] {
+        if !v.iter().any(|u| u.contains(needle)) {
+            v.push(url.to_string());
+        }
     }
     v
+}
+
+/// Сервер картинок и вложений Discord.
+pub const MEDIA_TARGET: &str = "https://media.discordapp.net";
+
+/// Профили, после которых DPI провайдера какое-то время режет соединения и искажает
+/// проверку следующих (issue #18915 про ALT7) — в автоподборе они идут последними.
+pub fn test_last(id: &str) -> bool {
+    id.ends_with("(ALT7)")
 }
 
 /// Адрес на домене голосовых серверов Discord (отдаёт список RTC-серверов).
@@ -232,8 +244,7 @@ pub fn better(a: &TestScore, b: &TestScore) -> bool {
 /// аварийный (профили по убыванию прошлых результатов, до первого рабочего).
 pub fn run_auto_select(
     profiles: Vec<Profile>,
-    game: GameFilter,
-    yt: YoutubeWs,
+    opts: LaunchOpts,
     cancel: Arc<AtomicBool>,
     stop_at_first_healthy: bool,
     mut emit: impl FnMut(TestEvent),
@@ -262,7 +273,7 @@ pub fn run_auto_select(
         // WinDivert поднимается за доли секунды; упавший профиль ловим за это же время
         let need = best.as_ref().map(|(_, b)| b.ok.max(1));
         let mut alive = None;
-        let score = match zapret::spawn(p, game, yt, Duration::from_millis(350)) {
+        let score = match zapret::spawn(p, &opts, Duration::from_millis(350)) {
             Ok(child) => {
                 let s = run_checks(&targets, 64 * 1024, FAST, need);
                 alive = Some(child);

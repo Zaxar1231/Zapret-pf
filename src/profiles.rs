@@ -5,7 +5,7 @@
 
 use std::path::Path;
 
-use crate::config::{GameFilter, YoutubeWs};
+use crate::config::LaunchOpts;
 use crate::paths;
 
 #[derive(Clone, Debug)]
@@ -18,14 +18,64 @@ pub struct Profile {
     pub args: Vec<String>,
 }
 
+/// Опции, которые выбирают трафик (а не описывают, как его обходить).
+fn is_selector(arg: &str) -> bool {
+    const SEL: [&str; 9] = ["--name=", "--filter-", "--hostlist", "--ipset", "--import=", "--template", "--wf-", "--ipcache", "--lua-init="];
+    SEL.iter().any(|p| arg.starts_with(p)) || arg == "--new"
+}
+
+fn has_port(arg: &str, prefix: &str, port: &str) -> bool {
+    arg.strip_prefix(prefix).is_some_and(|ports| ports.split(',').any(|p| p == port))
+}
+
+/// Исправление «бесконечного подключения к RTC» (issue #18993 в zapret-discord-youtube):
+/// голосовой WebSocket Discord идёт к *.discord.media на 443 или на 2053–8443.
+/// В профилях для 2053–8443 стоит отдельный метод, который у многих провайдеров
+/// не проходит, хотя метод для 443 работает. Даём блоку «Discord Media» действия
+/// блока, который обходит 443 для list-general (там и discord.com).
+pub fn discord_voice_fix(args: Vec<String>) -> Vec<String> {
+    let mut blocks: Vec<Vec<String>> = vec![Vec::new()];
+    for a in args {
+        let end = a == "--new";
+        blocks.last_mut().unwrap().push(a);
+        if end {
+            blocks.push(Vec::new());
+        }
+    }
+    let media = blocks.iter().position(|b| {
+        b.iter().any(|a| a.starts_with("--hostlist-domains=") && a.contains("discord.media"))
+            && b.iter().any(|a| has_port(a, "--filter-tcp=", "2053"))
+            && !b.iter().any(|a| has_port(a, "--filter-tcp=", "443"))
+    });
+    let tls = blocks.iter().position(|b| {
+        b.iter().any(|a| has_port(a, "--filter-tcp=", "443"))
+            && b.iter().any(|a| a.starts_with("--hostlist=") && a.contains("list-general"))
+    });
+    if let (Some(m), Some(t)) = (media, tls) {
+        let actions: Vec<String> = blocks[t].iter().filter(|a| !is_selector(a)).cloned().collect();
+        if !actions.is_empty() {
+            let ends_new = blocks[m].last().is_some_and(|a| a == "--new");
+            let mut b: Vec<String> = blocks[m].iter().filter(|a| is_selector(a) && *a != "--new").cloned().collect();
+            b.extend(actions);
+            if ends_new {
+                b.push("--new".into());
+            }
+            blocks[m] = b;
+        }
+    }
+    blocks.concat()
+}
+
 impl Profile {
     /// Готовые аргументы для запуска движка.
-    pub fn resolved_args(&self, game: GameFilter, yt: YoutubeWs) -> Vec<String> {
+    pub fn resolved_args(&self, o: &LaunchOpts) -> Vec<String> {
+        let yt = o.youtube_ws;
         let zapret = paths::with_trailing_sep(&paths::zapret_dir());
         let bin = paths::with_trailing_sep(&paths::bin_dir());
         let lists = paths::with_trailing_sep(&paths::lists_dir());
         let lua = paths::with_trailing_sep(&paths::lua_dir());
-        let (gtcp, gudp) = game.ports();
+        let (gtcp, gudp) = o.game.ports(&o.game_tcp, &o.game_udp);
+        let (gtcp, gudp) = (gtcp.as_str(), gudp.as_str());
         let mut out = Vec::new();
         for a in &self.args {
             // переменные, которые раскрываются в несколько аргументов (или в ничто)
@@ -54,6 +104,9 @@ impl Profile {
             if !v.is_empty() {
                 out.push(v);
             }
+        }
+        if o.voice_fix {
+            out = discord_voice_fix(out);
         }
         out
     }
@@ -211,6 +264,7 @@ fn tokenize(s: &str) -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::config::{GameFilter, YoutubeWs};
 
     #[test]
     fn parses_general_bat() {
@@ -246,13 +300,47 @@ start \"zapret: %~n0\" /min \"%BIN%winws2.exe\" --wf-tcp-out=80,443,%GameFilterT
         assert_eq!(args.last().unwrap(), "--lua-desync=fake:blob=ACTIVE_GAME:repeats=12:payload=all");
 
         let p = Profile { id: "general".into(), title: "GENERAL".into(), args: args.clone() };
-        let off = p.resolved_args(GameFilter::Off, YoutubeWs::Disabled);
+        let mut o = LaunchOpts { youtube_ws: YoutubeWs::Disabled, ..Default::default() };
+        let off = p.resolved_args(&o);
         assert!(off.iter().all(|a| !a.contains('%')), "{off:?}");
         assert!(!off.iter().any(|a| a.contains("GooglevideoWS")));
-        let on = p.resolved_args(GameFilter::Off, YoutubeWs::WsDisorder);
+        o.youtube_ws = YoutubeWs::WsDisorder;
+        let on = p.resolved_args(&o);
         assert!(on.iter().any(|a| a == "--name=GooglevideoWS"));
         assert!(on.iter().any(|a| a.starts_with("--lua-init=@") && a.ends_with("wssize-retry.lua")));
         assert_eq!(on.len(), off.len() + 4 + 12);
+    }
+
+    #[test]
+    fn game_filter_ports() {
+        let p = Profile { id: "g".into(), title: "G".into(), args: vec!["--wf-tcp-out=80,443,%GameFilterTCP%".into(), "--wf-udp-out=443,%GameFilterUDP%".into()] };
+        let mut o = LaunchOpts::default();
+        assert_eq!(p.resolved_args(&o), ["--wf-tcp-out=80,443,12", "--wf-udp-out=443,12"]);
+        o.game = GameFilter::Udp;
+        o.game_udp = "27015-27050".into();
+        assert_eq!(p.resolved_args(&o), ["--wf-tcp-out=80,443,12", "--wf-udp-out=443,27015-27050"]);
+    }
+
+    #[test]
+    fn voice_fix_copies_443_method() {
+        let a = |s: &str| s.split_whitespace().map(String::from).collect::<Vec<_>>();
+        let args = a("--wf-tcp-out=80,443 --new \
+            --name=Discord_Media --filter-tcp=2053,2083,2087,2096,8443 --hostlist-domains=discord.media --payload=tls_client_hello --lua-desync=multisplit:seqovl=681 --new \
+            --name=Domain_TLS --filter-tcp=80,443 --hostlist=C:/z/lists/list-general.txt --import=h --payload=tls_client_hello --lua-desync=fake:blob=stun2 --lua-desync=multisplit:seqovl=661 --new \
+            --name=IP --filter-tcp=443 --ipset=x --lua-desync=other");
+        let args: Vec<String> = args.into_iter().filter(|s| s != "\\").collect();
+        let fixed = discord_voice_fix(args.clone());
+        let media: Vec<&String> = fixed.iter().skip_while(|s| *s != "--name=Discord_Media").take_while(|s| *s != "--new").collect();
+        assert_eq!(
+            media,
+            ["--name=Discord_Media", "--filter-tcp=2053,2083,2087,2096,8443", "--hostlist-domains=discord.media", "--payload=tls_client_hello", "--lua-desync=fake:blob=stun2", "--lua-desync=multisplit:seqovl=661"]
+        );
+        assert_eq!(fixed.iter().filter(|s| *s == "--new").count(), 3);
+        // остальные блоки не тронуты
+        assert!(fixed.ends_with(&args[args.len() - 13..]));
+        // профиль без отдельного блока Discord Media не меняется
+        let plain = a("--name=Domain_TLS --filter-tcp=80,443,2053 --hostlist=list-general.txt --lua-desync=x");
+        assert_eq!(discord_voice_fix(plain.clone()), plain);
     }
 
     #[test]

@@ -2,9 +2,11 @@
 
 mod app;
 mod config;
+mod diag;
 mod icon;
 mod notify;
 mod paths;
+mod zsettings;
 mod profiles;
 mod sys;
 mod tester;

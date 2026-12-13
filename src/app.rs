@@ -8,12 +8,13 @@ use std::time::{Duration, Instant};
 use egui::{pos2, vec2, Align, Align2, Color32, CornerRadius, Layout, Rect, Sense, Stroke, StrokeKind, Theme, Ui};
 
 use crate::config::{Config, GameFilter, TestScore, ThemeMode, YoutubeWs};
+use crate::zsettings::{self, FakeSlot, IpsetMode};
 use crate::profiles::{self, Profile};
 use crate::theme::{self, Palette};
 use crate::tester::{self, TestEvent};
 use crate::updater::{self, AppUpdate};
 use crate::widgets::{self, ButtonKind, Icon};
-use crate::{paths, sys, zapret};
+use crate::{diag, paths, sys, zapret};
 
 enum Msg {
     Running(bool),
@@ -26,6 +27,12 @@ enum Msg {
     ZapretUpdated(Result<String, String>, bool),
     AppUpdateStarted(Result<(), String>),
     Info(String),
+    /// Файлы zapret изменились — перечитать настройки и переподключиться.
+    ZsChanged,
+    /// Результат проверки компьютера.
+    Diag(Vec<diag::Problem>),
+    /// Записи hosts изменены (или нет) — сообщение и новое состояние.
+    Hosts(String, diag::HostsState),
     /// Результат фоновой проверки: (оценка, есть ли интернет).
     Health(TestScore, bool),
 }
@@ -45,6 +52,7 @@ enum Busy {
 enum Screen {
     Main,
     Settings,
+    Help,
 }
 
 pub struct ZapretApp {
@@ -87,6 +95,16 @@ pub struct ZapretApp {
     first_check: bool,
     /// Окно на переднем плане (иначе важные события дублируются уведомлением).
     focused: bool,
+    /// Состояние файлов zapret для экрана настроек (читается при его открытии).
+    zs: Option<ZState>,
+    /// Поля ввода портов игрового фильтра.
+    ports_edit: (String, String),
+    /// Раскрыт блок «Для опытных» в настройках.
+    show_advanced: bool,
+    /// Результат проверки компьютера (`None` — идёт проверка).
+    problems: Option<Vec<diag::Problem>>,
+    /// Записи Discord в hosts.
+    hosts: Option<diag::HostsState>,
     // трей
     #[cfg(windows)]
     tray: Option<crate::tray::Tray>,
@@ -100,6 +118,42 @@ pub struct ZapretApp {
     frames: Arc<std::sync::atomic::AtomicU64>,
 }
 
+/// Настройки, которые хранятся в файлах zapret (общие с service.bat).
+struct ZState {
+    ipset: IpsetMode,
+    fakes: Vec<String>,
+    discord_fake: Option<String>,
+    game_fake: Option<String>,
+}
+
+impl ZState {
+    fn load() -> Self {
+        Self {
+            ipset: zsettings::ipset_mode(),
+            fakes: zsettings::fake_files(),
+            discord_fake: zsettings::current_fake(FakeSlot::Discord),
+            game_fake: zsettings::current_fake(FakeSlot::Game),
+        }
+    }
+}
+
+/// Понятное имя фейка: `quic_initial_www_google_com` → «QUIC · www.google.com».
+fn fake_label(name: &str) -> String {
+    let (kind, rest) = if let Some(r) = name.strip_prefix("quic_initial_") {
+        ("QUIC", r)
+    } else if let Some(r) = name.strip_prefix("tls_clienthello_") {
+        ("TLS", r)
+    } else {
+        return name.to_uppercase();
+    };
+    // хвост «_2», «_3» — вариант того же сайта
+    let (host, var) = match rest.rsplit_once('_') {
+        Some((h, v)) if v.chars().all(|c| c.is_ascii_digit()) => (h, format!(" ({v})")),
+        _ => (rest, String::new()),
+    };
+    format!("{kind} · {}{var}", host.replace('_', "."))
+}
+
 /// Как часто проверять, что текущий профиль ещё работает.
 const HEALTH_INTERVAL: Duration = Duration::from_secs(60);
 /// Первая проверка после подключения: сразу видно, что профиль действительно работает.
@@ -111,7 +165,8 @@ impl ZapretApp {
     pub fn new(cc: &eframe::CreationContext<'_>, autostart: bool, instance: Option<std::net::TcpListener>) -> Self {
         theme::install_fonts(&cc.egui_ctx);
         theme::apply(&cc.egui_ctx);
-        let cfg = Config::load();
+        let mut cfg = Config::load();
+        cfg.sync_from_zapret();
         apply_theme_pref(&cc.egui_ctx, cfg.theme);
 
         let (tx, rx) = channel();
@@ -146,6 +201,11 @@ impl ZapretApp {
             failover_pause_until: None,
             first_check: false,
             focused: true,
+            zs: None,
+            ports_edit: (String::new(), String::new()),
+            show_advanced: false,
+            problems: None,
+            hosts: None,
             #[cfg(windows)]
             tray: None,
             #[cfg(windows)]
@@ -317,10 +377,9 @@ impl ZapretApp {
         };
         self.busy = Busy::Connecting;
         self.pause_poll.store(true, Ordering::Relaxed);
-        let game = self.cfg.game_filter;
-        let yt = self.cfg.youtube_ws;
+        let opts = self.cfg.launch();
         self.bg(move |tx, ctx| {
-            let r = zapret::start(&p, game, yt).map(|_| p.id.clone());
+            let r = zapret::start(&p, &opts).map(|_| p.id.clone());
             Self::send(&tx, &ctx, Msg::Connected(r));
         });
     }
@@ -406,7 +465,7 @@ impl ZapretApp {
                 let s = scores.get(&p.id).cloned().unwrap_or_default();
                 // неизвестные профили — посередине, текущий — в самом конце
                 let current = cur.as_deref() == Some(p.id.as_str());
-                (current, std::cmp::Reverse(s.ok), s.avg_ms)
+                (current, tester::test_last(&p.id), std::cmp::Reverse(s.ok), s.avg_ms)
             };
             profiles.sort_by_key(key);
         } else {
@@ -416,15 +475,14 @@ impl ZapretApp {
             let scores = std::mem::take(&mut self.cfg.scores);
             profiles.sort_by_key(|p| {
                 let s = scores.get(&p.id).cloned().unwrap_or_default();
-                (std::cmp::Reverse(s.ok), if s.ok > 0 { s.avg_ms } else { u64::MAX })
+                (tester::test_last(&p.id), std::cmp::Reverse(s.ok), if s.ok > 0 { s.avg_ms } else { u64::MAX })
             });
         }
         self.busy = Busy::Testing { index: 0, total: profiles.len(), profile: String::new(), auto: failover };
-        let game = self.cfg.game_filter;
-        let yt = self.cfg.youtube_ws;
+        let opts = self.cfg.launch();
         let cancel = self.cancel.clone();
         self.bg(move |tx, ctx| {
-            tester::run_auto_select(profiles, game, yt, cancel, failover, |ev| Self::send(&tx, &ctx, Msg::Test(ev)));
+            tester::run_auto_select(profiles, opts, cancel, failover, |ev| Self::send(&tx, &ctx, Msg::Test(ev)));
         });
     }
 
@@ -656,6 +714,15 @@ impl ZapretApp {
                     }
                 },
                 Msg::Info(s) => self.notify(s),
+                Msg::Diag(v) => self.problems = Some(v),
+                Msg::ZsChanged => {
+                    self.zs = paths::zapret_installed().then(ZState::load);
+                    self.engine_changed();
+                }
+                Msg::Hosts(m, st) => {
+                    self.hosts = Some(st);
+                    self.notify(m);
+                }
             }
         }
     }
@@ -666,11 +733,12 @@ impl ZapretApp {
         ui.horizontal(|ui| {
             ui.set_height(56.0);
             ui.add_space(4.0);
-            if self.screen == Screen::Settings {
+            if self.screen != Screen::Main {
                 if widgets::icon_button(ui, pal, Icon::Back, "Назад").clicked() {
                     self.screen = Screen::Main;
                 }
-                ui.label(egui::RichText::new("Настройки").font(theme::regular(22.0)).color(pal.on_surface));
+                let title = if self.screen == Screen::Help { "Решение проблем" } else { "Настройки" };
+                ui.label(egui::RichText::new(title).font(theme::regular(22.0)).color(pal.on_surface));
             } else {
                 ui.add_space(8.0);
                 ui.label(egui::RichText::new("Zapret PF").font(theme::semibold(22.0)).color(pal.on_surface));
@@ -679,10 +747,10 @@ impl ZapretApp {
                 ui.add_space(4.0);
                 if self.screen == Screen::Main {
                     if widgets::icon_button(ui, pal, Icon::Gear, "Настройки").clicked() {
-                        self.screen = Screen::Settings;
+                        self.open_settings();
                     }
-                    if widgets::icon_button(ui, pal, Icon::Refresh, "Проверить обновления").clicked() {
-                        self.check_updates(true);
+                    if widgets::icon_button(ui, pal, Icon::Info, "Решение проблем").clicked() {
+                        self.open_help();
                     }
                 }
             });
@@ -1257,6 +1325,439 @@ impl ZapretApp {
         ui.add_space(2.0);
     }
 
+    fn open_help(&mut self) {
+        self.zs = paths::zapret_installed().then(ZState::load);
+        self.hosts = Some(diag::hosts_state_local());
+        self.problems = None;
+        self.bg(|tx, ctx| Self::send(&tx, &ctx, Msg::Diag(diag::run_checks())));
+        self.screen = Screen::Help;
+    }
+
+    /// Карточка «проблема → что сделать».
+    fn help_card(ui: &mut Ui, pal: &Palette, title: &str, body: &str, add: impl FnOnce(&mut Ui)) {
+        egui::Frame::new().fill(pal.surface_container_low).corner_radius(CornerRadius::same(16)).inner_margin(egui::Margin::same(16)).show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.spacing_mut().item_spacing.y = 4.0;
+            ui.add(egui::Label::new(egui::RichText::new(title).font(theme::semibold(16.0)).color(pal.on_surface)).wrap());
+            ui.add(egui::Label::new(egui::RichText::new(body).font(theme::regular(13.0)).color(pal.on_surface_variant)).wrap());
+            ui.add_space(6.0);
+            ui.horizontal_wrapped(add);
+        });
+        ui.add_space(10.0);
+    }
+
+    fn done_label(ui: &mut Ui, pal: &Palette, text: &str) {
+        let (r, _) = ui.allocate_exact_size(vec2(20.0, 20.0), Sense::hover());
+        widgets::paint_icon(ui, Icon::Check, r, pal.success);
+        ui.label(egui::RichText::new(text).font(theme::semibold(14.0)).color(pal.success));
+        ui.add_space(8.0);
+    }
+
+    /// Следующий фейк для голоса Discord — «попробовать другой вариант».
+    fn next_voice_fake(&mut self) {
+        let Some(zs) = &self.zs else { return };
+        if zs.fakes.is_empty() {
+            return;
+        }
+        let i = zs.discord_fake.as_ref().and_then(|c| zs.fakes.iter().position(|f| f == c)).map(|i| i + 1).unwrap_or(0);
+        let next = zs.fakes[i % zs.fakes.len()].clone();
+        match zsettings::set_fake(FakeSlot::Discord, &next) {
+            Ok(()) => {
+                self.zs = Some(ZState::load());
+                self.notify(format!("Вариант для голоса: {}. Перезайдите в голосовой канал", fake_label(&next)));
+                self.engine_changed();
+            }
+            Err(e) => self.notify(e),
+        }
+    }
+
+    fn help(&mut self, ui: &mut Ui, pal: &Palette) {
+        ui.add_space(4.0);
+        ui.label(
+            egui::RichText::new("Выберите, что не работает. Исправления безопасны, их можно отменить.")
+                .font(theme::regular(14.0))
+                .color(pal.on_surface_variant),
+        );
+        ui.add_space(12.0);
+        let free = !self.is_busy();
+
+        // 1. Discord: картинки, загрузка — записи hosts из zapret-discord-youtube
+        let hosts = self.hosts.unwrap_or(diag::HostsState::Missing);
+        let mut hosts_action: Option<bool> = None;
+        Self::help_card(
+            ui,
+            pal,
+            "Discord не грузит картинки или не открывается",
+            "Добавим адреса серверов Discord в файл hosts — так советуют разработчики zapret. Помогает, когда провайдер подменяет адреса.",
+            |ui| {
+                if hosts == diag::HostsState::Ok {
+                    Self::done_label(ui, pal, "Адреса добавлены");
+                    if diag::hosts_added_by_us() && widgets::button(ui, pal, ButtonKind::Text, None, "Отменить", free).clicked() {
+                        hosts_action = Some(false);
+                    }
+                } else {
+                    let label = if hosts == diag::HostsState::Outdated { "Обновить адреса" } else { "Исправить" };
+                    if widgets::button(ui, pal, ButtonKind::Filled, None, label, free).clicked() {
+                        hosts_action = Some(true);
+                    }
+                }
+            },
+        );
+        if let Some(add) = hosts_action {
+            self.bg(move |tx, ctx| {
+                let r = if add { diag::add_hosts() } else { diag::remove_hosts() };
+                let m = match r {
+                    Ok(()) if add => "Адреса Discord добавлены. Перезапустите Discord".to_string(),
+                    Ok(()) => "Адреса Discord убраны из hosts".to_string(),
+                    Err(e) => format!("Не получилось: {e}"),
+                };
+                Self::send(&tx, &ctx, Msg::Hosts(m, diag::hosts_state_local()));
+            });
+        }
+
+        // 2. Голос Discord
+        let mut enable_fix = false;
+        let mut next_fake = false;
+        let has_fakes = self.zs.as_ref().is_some_and(|z| !z.fakes.is_empty());
+        let voice_body = if self.cfg.voice_fix {
+            "Исправление голоса уже включено. Если не помогло — попробуйте другой вариант обхода для звонков, затем перезайдите в канал. Ещё помогает сменить регион голосового сервера в настройках канала."
+        } else {
+            "Включите исправление: голосовые серверы на портах 2053–8443 будут обходиться так же, как сайт Discord."
+        };
+        Self::help_card(ui, pal, "Голос Discord: бесконечное «Подключение к RTC»", voice_body, |ui| {
+            if !self.cfg.voice_fix {
+                enable_fix = widgets::button(ui, pal, ButtonKind::Filled, None, "Включить исправление", free).clicked();
+            } else if has_fakes {
+                next_fake = widgets::button(ui, pal, ButtonKind::Tonal, Some(Icon::Refresh), "Другой вариант", free).clicked();
+            }
+        });
+        if enable_fix {
+            self.cfg.voice_fix = true;
+            self.engine_changed();
+            self.notify("Исправление голоса включено. Перезайдите в голосовой канал");
+        }
+        if next_fake {
+            self.next_voice_fake();
+        }
+
+        // 3. Ничего не открывается
+        let mut reselect = false;
+        let mut upd = false;
+        let zapret_old = self.zapret_remote.as_deref().zip(self.zapret_local.as_deref()).is_some_and(|(r, l)| updater::is_newer(r, l));
+        Self::help_card(
+            ui,
+            pal,
+            "Сайты перестали открываться",
+            "Провайдеры меняют блокировки, и профиль может перестать работать. Подберём рабочий заново — это займёт несколько секунд.",
+            |ui| {
+                reselect = widgets::button(ui, pal, ButtonKind::Filled, Some(Icon::Sparkle), "Подобрать профиль", free && paths::zapret_installed()).clicked();
+                if zapret_old {
+                    upd = widgets::button(ui, pal, ButtonKind::Tonal, Some(Icon::Download), "Обновить zapret", free).clicked();
+                }
+            },
+        );
+        if reselect {
+            self.screen = Screen::Main;
+            self.auto_select(false);
+        }
+        if upd {
+            self.screen = Screen::Main;
+            self.update_zapret();
+        }
+
+        // 4. Проверка компьютера — Run Diagnostics из service.bat
+        let mut fix: Option<diag::Fix> = None;
+        let mut recheck = false;
+        egui::Frame::new().fill(pal.surface_container_low).corner_radius(CornerRadius::same(16)).inner_margin(egui::Margin::same(16)).show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.spacing_mut().item_spacing.y = 4.0;
+            ui.label(egui::RichText::new("Проверка компьютера").font(theme::semibold(16.0)).color(pal.on_surface));
+            match &self.problems {
+                None => {
+                    ui.label(egui::RichText::new("Ищу программы и настройки, которые мешают zapret…").font(theme::regular(13.0)).color(pal.on_surface_variant));
+                    ui.allocate_ui(vec2(ui.available_width(), 8.0), |ui| widgets::linear_progress(ui, pal, None));
+                    ui.ctx().request_repaint();
+                }
+                Some(list) if list.is_empty() => {
+                    ui.horizontal(|ui| Self::done_label(ui, pal, "Проблем не найдено"));
+                }
+                Some(list) => {
+                    for p in list {
+                        ui.add_space(6.0);
+                        let col = if p.level == diag::Level::Error { pal.error } else { pal.tertiary };
+                        ui.horizontal(|ui| {
+                            let (r, _) = ui.allocate_exact_size(vec2(20.0, 20.0), Sense::hover());
+                            widgets::paint_icon(ui, Icon::Warning, r, col);
+                            ui.add(egui::Label::new(egui::RichText::new(&p.title).font(theme::semibold(14.0)).color(pal.on_surface)).wrap());
+                        });
+                        ui.add(egui::Label::new(egui::RichText::new(&p.detail).font(theme::regular(13.0)).color(pal.on_surface_variant)).wrap());
+                        if let Some(f) = &p.fix {
+                            if widgets::button(ui, pal, ButtonKind::Tonal, None, "Исправить", free).clicked() {
+                                fix = Some(f.clone());
+                            }
+                        }
+                    }
+                }
+            }
+            ui.add_space(4.0);
+            recheck = self.problems.is_some() && widgets::button(ui, pal, ButtonKind::Text, Some(Icon::Refresh), "Проверить снова", true).clicked();
+        });
+        ui.add_space(10.0);
+        if let Some(f) = fix {
+            if f == diag::Fix::ReinstallZapret {
+                self.screen = Screen::Main;
+                self.update_zapret();
+            } else {
+                self.problems = None;
+                self.bg(move |tx, ctx| {
+                    let m = diag::apply(&f).unwrap_or_else(|e| e);
+                    Self::send(&tx, &ctx, Msg::Info(m));
+                    Self::send(&tx, &ctx, Msg::Diag(diag::run_checks()));
+                });
+            }
+        }
+        if recheck {
+            self.problems = None;
+            self.bg(|tx, ctx| Self::send(&tx, &ctx, Msg::Diag(diag::run_checks())));
+        }
+
+        // 5. Кеш Discord
+        let mut clear = false;
+        Self::help_card(
+            ui,
+            pal,
+            "Discord ведёт себя странно после смены профиля",
+            "Очистим кеш Discord (картинки и служебные файлы). Discord закроется — запустите его снова. Сообщения и настройки не пострадают.",
+            |ui| {
+                clear = widgets::button(ui, pal, ButtonKind::Tonal, None, "Очистить кеш Discord", true).clicked();
+            },
+        );
+        if clear {
+            self.bg(|tx, ctx| {
+                let m = diag::clear_discord_cache().unwrap_or_else(|e| e);
+                Self::send(&tx, &ctx, Msg::Info(m));
+            });
+        }
+        ui.add_space(16.0);
+    }
+
+    fn tools_settings(&mut self, ui: &mut Ui, pal: &Palette) {
+        Self::settings_section(ui, pal, "Инструменты");
+        ui.horizontal_wrapped(|ui| {
+            if widgets::button(ui, pal, ButtonKind::Outlined, Some(Icon::Folder), "Папка zapret", true).clicked() {
+                let _ = std::fs::create_dir_all(paths::zapret_dir());
+                sys::open_path(&paths::zapret_dir());
+            }
+            if widgets::button(ui, pal, ButtonKind::Outlined, Some(Icon::Folder), "Списки", paths::zapret_installed()).clicked() {
+                zapret::ensure_user_lists();
+                sys::open_path(&paths::lists_dir());
+            }
+            if widgets::button(ui, pal, ButtonKind::Outlined, None, "Журнал winws", paths::log_file().exists()).clicked() {
+                sys::open_path(&paths::log_file());
+            }
+            if widgets::button(ui, pal, ButtonKind::Outlined, None, "Обновить список профилей", !self.is_busy()).clicked() {
+                self.profiles = profiles::load_profiles();
+                self.notify(format!("Найдено профилей: {}", self.profiles.len()));
+            }
+        });
+        ui.add_space(8.0);
+        ui.label(
+            egui::RichText::new(
+                "Свои домены добавляйте в lists\\list-general-user.txt, исключения — в list-exclude-user.txt. \
+                 Файлы сохраняются при обновлении zapret.",
+            )
+            .font(theme::regular(13.0))
+            .color(pal.on_surface_variant),
+        );
+
+    }
+
+    fn open_settings(&mut self) {
+        self.cfg.sync_from_zapret();
+        self.zs = paths::zapret_installed().then(ZState::load);
+        self.ports_edit = (self.cfg.game_tcp.clone(), self.cfg.game_udp.clone());
+        self.screen = Screen::Settings;
+    }
+
+    /// Изменились настройки движка: сохраняем (в том числе в файлы service.bat)
+    /// и переподключаемся, чтобы они вступили в силу.
+    fn engine_changed(&mut self) {
+        zsettings::write_game_filter(self.cfg.game_filter, &self.cfg.game_tcp, &self.cfg.game_udp);
+        zsettings::write_youtube_ws(self.cfg.youtube_ws);
+        self.cfg.save();
+        if self.connected && !self.is_busy() {
+            self.connect();
+        }
+    }
+
+    fn setting_title(ui: &mut Ui, pal: &Palette, title: &str, sub: &str) {
+        ui.label(egui::RichText::new(title).font(theme::regular(16.0)).color(pal.on_surface));
+        if !sub.is_empty() {
+            ui.label(egui::RichText::new(sub).font(theme::regular(13.0)).color(pal.on_surface_variant));
+        }
+        ui.add_space(4.0);
+    }
+
+    /// Раздел «Стратегия» — то же, что пункты SETTINGS в меню service.bat.
+    fn strategy_settings(&mut self, ui: &mut Ui, pal: &Palette) {
+        Self::settings_section(ui, pal, "Стратегия");
+
+        let mut v = self.cfg.voice_fix;
+        Self::setting_row(
+            ui,
+            pal,
+            "Исправление голоса Discord",
+            "От бесконечного «Подключение к RTC»: голосовые серверы на портах 2053–8443 обходятся так же, как сайт Discord на 443",
+            |ui| {
+                widgets::switch(ui, pal, &mut v);
+            },
+        );
+        if v != self.cfg.voice_fix {
+            self.cfg.voice_fix = v;
+            self.engine_changed();
+        }
+
+        // игровой фильтр — пункт 4 service.bat, с портами (пункты 5–7 его подменю)
+        Self::setting_title(ui, pal, "Игровой фильтр", "Обход для игр и приложений. Включайте, только если без него не работает.");
+        let labels: Vec<&str> = GameFilter::ALL.iter().map(|g| g.label()).collect();
+        let cur = GameFilter::ALL.iter().position(|g| *g == self.cfg.game_filter).unwrap_or(0);
+        if let Some(i) = widgets::segmented(ui, pal, "game", &labels, cur) {
+            self.cfg.game_filter = GameFilter::ALL[i];
+            self.engine_changed();
+        }
+        if self.cfg.game_filter != GameFilter::Off {
+            ui.add_space(6.0);
+            let mut apply = false;
+            let (show_tcp, show_udp) = match self.cfg.game_filter {
+                GameFilter::Tcp => (true, false),
+                GameFilter::Udp => (false, true),
+                _ => (true, true),
+            };
+            for (label, field, show) in [("TCP-порты", 0, show_tcp), ("UDP-порты", 1, show_udp)] {
+                if !show {
+                    continue;
+                }
+                ui.horizontal(|ui| {
+                    ui.add_sized(vec2(80.0, 28.0), egui::Label::new(egui::RichText::new(label).font(theme::regular(14.0)).color(pal.on_surface_variant)));
+                    let text = if field == 0 { &mut self.ports_edit.0 } else { &mut self.ports_edit.1 };
+                    let valid = zsettings::validate_ports(text).is_some();
+                    let r = ui.add(
+                        egui::TextEdit::singleline(text)
+                            .desired_width(ui.available_width() - 8.0)
+                            .hint_text("1024-65535")
+                            .text_color(if valid { pal.on_surface } else { pal.error }),
+                    );
+                    if r.lost_focus() {
+                        apply = true;
+                    }
+                });
+            }
+            ui.label(
+                egui::RichText::new("Например: 1024-1934,1936-65535. Применяется, когда поле теряет фокус.")
+                    .font(theme::regular(12.0))
+                    .color(pal.on_surface_variant),
+            );
+            if apply {
+                let t = zsettings::validate_ports(&self.ports_edit.0);
+                let u = zsettings::validate_ports(&self.ports_edit.1);
+                match (t, u) {
+                    (Some(t), Some(u)) => {
+                        if t != self.cfg.game_tcp || u != self.cfg.game_udp {
+                            self.ports_edit = (t.clone(), u.clone());
+                            self.cfg.game_tcp = t;
+                            self.cfg.game_udp = u;
+                            self.engine_changed();
+                        }
+                    }
+                    _ => self.notify("Неверный список портов: числа 1–65535 и диапазоны через запятую"),
+                }
+            }
+        }
+        ui.add_space(12.0);
+
+        // IPSet — пункт 5 service.bat
+        if let Some(zs) = &self.zs {
+            let cur = zs.ipset;
+            let sub = match cur {
+                IpsetMode::Loaded => "Обход для адресов из lists\\ipset-all.txt (Discord, Cloudflare и др.)",
+                IpsetMode::None => "Правила по IP-адресам выключены",
+                IpsetMode::Any => "Правила по IP-адресам применяются ко всем адресам — может замедлить другие сайты",
+            };
+            Self::setting_title(ui, pal, "Фильтр IPSet", sub);
+            let labels: Vec<&str> = IpsetMode::ALL.iter().map(|m| m.label()).collect();
+            let i = IpsetMode::ALL.iter().position(|m| *m == cur).unwrap_or(0);
+            if let Some(i) = widgets::segmented(ui, pal, "ipset", &labels, i) {
+                match zsettings::set_ipset_mode(IpsetMode::ALL[i]) {
+                    Ok(()) => {
+                        self.zs = Some(ZState::load());
+                        self.engine_changed();
+                    }
+                    Err(e) => self.notify(e),
+                }
+            }
+            let mut upd_ip = false;
+            ui.horizontal(|ui| {
+                upd_ip = widgets::button(ui, pal, ButtonKind::Text, Some(Icon::Download), "Обновить список адресов", !self.is_busy()).clicked();
+            });
+            if upd_ip {
+                self.bg(|tx, ctx| {
+                    let m = match updater::update_ipset() {
+                        Ok(()) => "Список IPSet обновлён и включён".to_string(),
+                        Err(e) => format!("Ошибка обновления IPSet: {e}"),
+                    };
+                    Self::send(&tx, &ctx, Msg::Info(m));
+                    Self::send(&tx, &ctx, Msg::ZsChanged);
+                });
+            }
+            ui.add_space(12.0);
+        }
+
+        // YouTube WS — пункт 7 (только zapret 2.x)
+        if paths::bin_dir().join("winws2.exe").exists() {
+            Self::setting_title(ui, pal, "YouTube WS", "Дополнительный обход для видео YouTube (googlevideo). По умолчанию — Disorder.");
+            let labels: Vec<&str> = YoutubeWs::ALL.iter().map(|g| g.label()).collect();
+            let cur = YoutubeWs::ALL.iter().position(|g| *g == self.cfg.youtube_ws).unwrap_or(2);
+            if let Some(i) = widgets::segmented(ui, pal, "ytws", &labels, cur) {
+                self.cfg.youtube_ws = YoutubeWs::ALL[i];
+                self.engine_changed();
+            }
+            ui.add_space(8.0);
+        }
+
+        // активные фейки — пункт 8 «Replace Active Fakes»
+        let mut change: Option<(FakeSlot, String)> = None;
+        if let Some(zs) = &self.zs {
+            if !zs.fakes.is_empty() {
+                for (slot, title, sub, cur) in [
+                    (FakeSlot::Discord, "Фейк для голоса Discord", "Пакет-приманка для UDP звонков. Если голос не подключается — попробуйте другой.", &zs.discord_fake),
+                    (FakeSlot::Game, "Фейк для игрового фильтра", "Пакет-приманка для UDP игр.", &zs.game_fake),
+                ] {
+                    Self::setting_title(ui, pal, title, sub);
+                    let shown = cur.as_deref().map(fake_label).unwrap_or_else(|| "свой файл".into());
+                    let w = ui.available_width();
+                    egui::ComboBox::from_id_salt(("fake", title)).selected_text(shown).width(w - 8.0).height(320.0).show_ui(ui, |ui| {
+                        for f in &zs.fakes {
+                            if ui.selectable_label(cur.as_deref() == Some(f), fake_label(f)).clicked() {
+                                change = Some((slot, f.clone()));
+                            }
+                        }
+                    });
+                    ui.add_space(12.0);
+                }
+            }
+        }
+        if let Some((slot, name)) = change {
+            match zsettings::set_fake(slot, &name) {
+                Ok(()) => {
+                    self.zs = Some(ZState::load());
+                    self.notify(format!("Фейк заменён: {}", fake_label(&name)));
+                    self.engine_changed();
+                }
+                Err(e) => self.notify(e),
+            }
+        }
+    }
+
     fn setting_row(ui: &mut Ui, pal: &Palette, title: &str, subtitle: &str, add: impl FnOnce(&mut Ui)) {
         let w = ui.available_width();
         ui.allocate_ui_with_layout(vec2(w, 56.0), Layout::right_to_left(Align::Center), |ui| {
@@ -1277,45 +1778,6 @@ impl ZapretApp {
 
     fn settings(&mut self, ui: &mut Ui, pal: &Palette) {
         Self::settings_section(ui, pal, "Подключение");
-        ui.label(egui::RichText::new("Игровой фильтр").font(theme::regular(16.0)).color(pal.on_surface));
-        ui.label(
-            egui::RichText::new("Обход для игр и приложений на портах 1024-65535. Включайте, только если без него не работает.")
-                .font(theme::regular(13.0))
-                .color(pal.on_surface_variant),
-        );
-        ui.add_space(4.0);
-        let labels: Vec<&str> = GameFilter::ALL.iter().map(|g| g.label()).collect();
-        let cur = GameFilter::ALL.iter().position(|g| *g == self.cfg.game_filter).unwrap_or(0);
-        if let Some(i) = widgets::segmented(ui, pal, "game", &labels, cur) {
-            self.cfg.game_filter = GameFilter::ALL[i];
-            self.cfg.save();
-            if self.connected && !self.is_busy() {
-                self.connect();
-            }
-        }
-        ui.add_space(12.0);
-
-        // YouTube WS есть только в zapret 2.x
-        if paths::bin_dir().join("winws2.exe").exists() {
-            ui.label(egui::RichText::new("YouTube WS").font(theme::regular(16.0)).color(pal.on_surface));
-            ui.label(
-                egui::RichText::new("Дополнительный обход для видео YouTube (googlevideo). По умолчанию — Disorder.")
-                    .font(theme::regular(13.0))
-                    .color(pal.on_surface_variant),
-            );
-            ui.add_space(4.0);
-            let labels: Vec<&str> = YoutubeWs::ALL.iter().map(|g| g.label()).collect();
-            let cur = YoutubeWs::ALL.iter().position(|g| *g == self.cfg.youtube_ws).unwrap_or(2);
-            if let Some(i) = widgets::segmented(ui, pal, "ytws", &labels, cur) {
-                self.cfg.youtube_ws = YoutubeWs::ALL[i];
-                self.cfg.save();
-                if self.connected && !self.is_busy() {
-                    self.connect();
-                }
-            }
-            ui.add_space(4.0);
-        }
-
         let mut v = self.cfg.autoconnect;
         Self::setting_row(ui, pal, "Подключаться при запуске", "Сразу включать выбранный профиль", |ui| {
             widgets::switch(ui, pal, &mut v);
@@ -1414,10 +1876,6 @@ impl ZapretApp {
                 chk = widgets::button(ui, pal, ButtonKind::Text, None, "Проверить", enabled).clicked();
             }
         });
-        let mut upd_ip = false;
-        Self::setting_row(ui, pal, "Список IPSet", "Обновить lists\\ipset-all.txt", |ui| {
-            upd_ip = widgets::button(ui, pal, ButtonKind::Text, None, "Обновить", enabled && paths::zapret_installed()).clicked();
-        });
         if upd_z {
             self.update_zapret();
         }
@@ -1427,43 +1885,31 @@ impl ZapretApp {
         if chk {
             self.check_updates(true);
         }
-        if upd_ip {
-            self.bg(|tx, ctx| {
-                let m = match updater::update_ipset() {
-                    Ok(()) => "Список IPSet обновлён".to_string(),
-                    Err(e) => format!("Ошибка обновления IPSet: {e}"),
-                };
-                Self::send(&tx, &ctx, Msg::Info(m));
-            });
+
+        Self::settings_section(ui, pal, "Помощь");
+        let mut help = false;
+        Self::setting_row(ui, pal, "Решение проблем", "Не грузит Discord, не работает голос, сайты не открываются", |ui| {
+            help = widgets::button(ui, pal, ButtonKind::Tonal, None, "Открыть", true).clicked();
+        });
+        if help {
+            self.open_help();
         }
 
-        Self::settings_section(ui, pal, "Инструменты");
-        ui.horizontal_wrapped(|ui| {
-            if widgets::button(ui, pal, ButtonKind::Outlined, Some(Icon::Folder), "Папка zapret", true).clicked() {
-                let _ = std::fs::create_dir_all(paths::zapret_dir());
-                sys::open_path(&paths::zapret_dir());
-            }
-            if widgets::button(ui, pal, ButtonKind::Outlined, Some(Icon::Folder), "Списки", paths::zapret_installed()).clicked() {
-                zapret::ensure_user_lists();
-                sys::open_path(&paths::lists_dir());
-            }
-            if widgets::button(ui, pal, ButtonKind::Outlined, None, "Журнал winws", paths::log_file().exists()).clicked() {
-                sys::open_path(&paths::log_file());
-            }
-            if widgets::button(ui, pal, ButtonKind::Outlined, None, "Обновить список профилей", !self.is_busy()).clicked() {
-                self.profiles = profiles::load_profiles();
-                self.notify(format!("Найдено профилей: {}", self.profiles.len()));
-            }
-        });
+        // всё, что повторяет меню service.bat, — в свёрнутом блоке
         ui.add_space(8.0);
-        ui.label(
-            egui::RichText::new(
-                "Свои домены добавляйте в lists\\list-general-user.txt, исключения — в list-exclude-user.txt. \
-                 Файлы сохраняются при обновлении zapret.",
-            )
-            .font(theme::regular(13.0))
-            .color(pal.on_surface_variant),
-        );
+        let label = if self.show_advanced { "Скрыть настройки для опытных" } else { "Настройки для опытных" };
+        if widgets::button(ui, pal, ButtonKind::Text, Some(Icon::Gear), label, true).clicked() {
+            self.show_advanced = !self.show_advanced;
+        }
+        if self.show_advanced {
+            ui.label(
+                egui::RichText::new("То же, что в меню service.bat. Обычно менять ничего не нужно — автоподбор справляется сам.")
+                    .font(theme::regular(13.0))
+                    .color(pal.on_surface_variant),
+            );
+            self.strategy_settings(ui, pal);
+            self.tools_settings(ui, pal);
+        }
 
         Self::settings_section(ui, pal, "О программе");
         ui.horizontal_wrapped(|ui| {
@@ -1543,7 +1989,13 @@ impl eframe::App for ZapretApp {
                         Screen::Main => {
                             self.hero(ui, &pal);
                             self.profile_list(ui, &pal);
-                            ui.add_space(12.0);
+                            ui.add_space(4.0);
+                            ui.vertical_centered(|ui| {
+                                if widgets::button(ui, &pal, ButtonKind::Text, Some(Icon::Info), "Что-то не работает?", true).clicked() {
+                                    self.open_help();
+                                }
+                            });
+                            ui.add_space(8.0);
                             ui.vertical_centered(|ui| {
                                 let z = self.zapret_local.clone().unwrap_or_else(|| "—".into());
                                 ui.label(
@@ -1554,6 +2006,7 @@ impl eframe::App for ZapretApp {
                             });
                         }
                         Screen::Settings => self.settings(ui, &pal),
+                        Screen::Help => self.help(ui, &pal),
                     }
                 });
             });

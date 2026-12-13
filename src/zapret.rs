@@ -4,7 +4,7 @@ use std::fs::OpenOptions;
 use std::process::{Child, Stdio};
 use std::time::{Duration, Instant};
 
-use crate::config::{GameFilter, YoutubeWs};
+use crate::config::LaunchOpts;
 use crate::paths;
 use crate::profiles::Profile;
 use crate::sys;
@@ -38,6 +38,8 @@ pub fn stop() {
     while is_running() && t.elapsed() < Duration::from_secs(5) {
         std::thread::sleep(Duration::from_millis(150));
     }
+    // драйвер WinDivert может остаться загруженным и после завершения движка (issue #18055)
+    sys::stop_windivert();
 }
 
 /// Создаёт пользовательские списки, если их нет (аналог `service.bat load_user_lists`).
@@ -72,8 +74,8 @@ pub fn prepare() -> Result<(), String> {
 
 /// Запускает движок и ждёт `settle`: если за это время процесс упал — ошибка
 /// (неверные аргументы или проблема с драйвером WinDivert).
-pub fn spawn(profile: &Profile, game: GameFilter, yt: YoutubeWs, settle: Duration) -> Result<Child, String> {
-    let args = profile.resolved_args(game, yt);
+pub fn spawn(profile: &Profile, opts: &LaunchOpts, settle: Duration) -> Result<Child, String> {
+    let args = profile.resolved_args(opts);
     let exe = paths::winws_exe();
     let exe_name = exe.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
     let log = OpenOptions::new()
@@ -113,12 +115,12 @@ pub fn kill_child(mut child: Child) {
 }
 
 /// Запускает движок с профилем. Процесс работает независимо от окна приложения.
-pub fn start(profile: &Profile, game: GameFilter, yt: YoutubeWs) -> Result<(), String> {
+pub fn start(profile: &Profile, opts: &LaunchOpts) -> Result<(), String> {
     prepare()?;
     if is_running() {
         stop();
     }
-    spawn(profile, game, yt, Duration::from_millis(700)).map(drop)
+    spawn(profile, opts, Duration::from_millis(700)).map(drop)
 }
 
 /// Локальная версия zapret — из строки `set "LOCAL_VERSION=x.y.z"` в service.bat.
