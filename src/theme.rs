@@ -12,6 +12,7 @@ pub struct Palette {
     pub on_primary_container: Color32,
     pub secondary_container: Color32,
     pub on_secondary_container: Color32,
+    pub tertiary: Color32,
     pub tertiary_container: Color32,
     pub on_tertiary_container: Color32,
     pub error: Color32,
@@ -28,6 +29,7 @@ pub struct Palette {
     pub outline_variant: Color32,
     pub inverse_surface: Color32,
     pub inverse_on_surface: Color32,
+    pub success: Color32,
     pub success_container: Color32,
     pub on_success_container: Color32,
 }
@@ -43,6 +45,7 @@ pub const LIGHT: Palette = Palette {
     on_primary_container: c(0x001946),
     secondary_container: c(0xDCE2F9),
     on_secondary_container: c(0x141B2C),
+    tertiary: c(0x715573),
     tertiary_container: c(0xFBD7FC),
     on_tertiary_container: c(0x29132D),
     error: c(0xBA1A1A),
@@ -59,6 +62,7 @@ pub const LIGHT: Palette = Palette {
     outline_variant: c(0xC5C6D0),
     inverse_surface: c(0x2F3036),
     inverse_on_surface: c(0xF1F0F7),
+    success: c(0x2E6B30),
     success_container: c(0xB1F2A8),
     on_success_container: c(0x002204),
 };
@@ -70,6 +74,7 @@ pub const DARK: Palette = Palette {
     on_primary_container: c(0xDAE2FF),
     secondary_container: c(0x3F4759),
     on_secondary_container: c(0xDCE2F9),
+    tertiary: c(0xDEBCDF),
     tertiary_container: c(0x583E5B),
     on_tertiary_container: c(0xFBD7FC),
     error: c(0xFFB4AB),
@@ -86,6 +91,7 @@ pub const DARK: Palette = Palette {
     outline_variant: c(0x44464F),
     inverse_surface: c(0xE2E2E9),
     inverse_on_surface: c(0x2F3036),
+    success: c(0x96D68E),
     success_container: c(0x14521B),
     on_success_container: c(0xB1F2A8),
 };

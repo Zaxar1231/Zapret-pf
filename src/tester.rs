@@ -45,8 +45,15 @@ pub fn targets() -> Vec<String> {
     if v.is_empty() {
         v = DEFAULT_TARGETS.iter().map(|s| s.to_string()).collect();
     }
+    // домен голосовых серверов Discord: без него «сайт открывается, а ГС не подключается»
+    if !v.iter().any(|u| u.contains("discord.media")) {
+        v.push(VOICE_TARGET.to_string());
+    }
     v
 }
+
+/// Адрес на домене голосовых серверов Discord (отдаёт список RTC-серверов).
+pub const VOICE_TARGET: &str = "https://latency.discord.media/rtc";
 
 /// Понятная причина ошибки запроса.
 fn describe_error(e: &reqwest::Error) -> String {
@@ -75,10 +82,15 @@ fn describe_error(e: &reqwest::Error) -> String {
     }
 }
 
-fn check_target(url: &str, limit: u64) -> Result<Duration, String> {
+/// Таймауты: при подборе — короткие (заблокированный сайт обычно просто «висит»,
+/// и ждать его долго бессмысленно), в фоновой проверке — подлиннее.
+const FAST: (u64, u64) = (1000, 2000);
+const SLOW: (u64, u64) = (2500, 4000);
+
+fn check_target(url: &str, limit: u64, (connect_ms, total_ms): (u64, u64)) -> Result<Duration, String> {
     let client = reqwest::blocking::Client::builder()
-        .timeout(Duration::from_millis(4000))
-        .connect_timeout(Duration::from_millis(2500))
+        .timeout(Duration::from_millis(total_ms))
+        .connect_timeout(Duration::from_millis(connect_ms))
         .pool_max_idle_per_host(0)
         .user_agent("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/130 Safari/537.36")
         .build()
@@ -95,17 +107,43 @@ fn check_target(url: &str, limit: u64) -> Result<Duration, String> {
     }
 }
 
-/// Проверка всех целей параллельно при уже запущенном (или не запущенном) движке.
-pub fn check_all(targets: &[String]) -> TestScore {
-    check_all_limited(targets, 64 * 1024)
-}
-
 /// То же, но с ограничением объёма скачивания на цель (для фоновых проверок).
 pub fn check_all_limited(targets: &[String], limit: u64) -> TestScore {
-    let results: Vec<Result<Duration, String>> = std::thread::scope(|s| {
-        let hs: Vec<_> = targets.iter().map(|t| s.spawn(move || check_target(t, limit))).collect();
-        hs.into_iter().map(|h| h.join().unwrap_or_else(|_| Err("ошибка проверки".into()))).collect()
-    });
+    run_checks(targets, limit, SLOW, None)
+}
+
+/// Параллельная проверка. `need` — сколько адресов должно открыться, чтобы профиль
+/// мог оказаться лучше уже найденного: как только это стало невозможно, дальше не ждём.
+fn run_checks(targets: &[String], limit: u64, timeouts: (u64, u64), need: Option<usize>) -> TestScore {
+    let (tx, rx) = std::sync::mpsc::channel();
+    for (i, url) in targets.iter().enumerate() {
+        let (tx, url) = (tx.clone(), url.clone());
+        std::thread::spawn(move || {
+            let _ = tx.send((i, check_target(&url, limit, timeouts)));
+        });
+    }
+    drop(tx);
+    let mut results: Vec<Option<Result<Duration, String>>> = vec![None; targets.len()];
+    let (mut done, mut failed) = (0usize, 0usize);
+    let deadline = Instant::now() + Duration::from_millis(timeouts.1 + 1500);
+    while done < targets.len() {
+        let left = deadline.saturating_duration_since(Instant::now());
+        let Ok((i, r)) = rx.recv_timeout(left) else { break };
+        if r.is_err() {
+            failed += 1;
+        }
+        results[i] = Some(r);
+        done += 1;
+        if let Some(need) = need {
+            if targets.len() - failed < need {
+                break; // этот профиль уже не может быть лучше найденного
+            }
+        }
+    }
+    let results: Vec<Result<Duration, String>> = results
+        .into_iter()
+        .map(|r| r.unwrap_or_else(|| Err("не проверялся — профиль уже хуже найденного".into())))
+        .collect();
     let ok: Vec<Duration> = results.iter().filter_map(|r| r.as_ref().ok()).copied().collect();
     let avg_ms = if ok.is_empty() { 0 } else { ok.iter().map(|d| d.as_millis() as u64).sum::<u64>() / ok.len() as u64 };
     let details = targets
@@ -117,6 +155,44 @@ pub fn check_all_limited(targets: &[String], limit: u64) -> TestScore {
         })
         .collect();
     TestScore { ok: ok.len(), total: targets.len(), avg_ms, details }
+}
+
+/// К какому сервису относится адрес (для надписи «Discord работает · YouTube нет»).
+pub fn service_of(url: &str) -> Option<&'static str> {
+    let u = url.to_lowercase();
+    if u.contains("discord") {
+        Some("Discord")
+    } else if u.contains("youtube") || u.contains("youtu.be") || u.contains("ytimg") || u.contains("googlevideo") {
+        Some("YouTube")
+    } else {
+        None
+    }
+}
+
+/// Сводка по сервисам: (название, открылось, всего адресов).
+pub fn services(score: &TestScore) -> Vec<(&'static str, usize, usize)> {
+    ["Discord", "YouTube"]
+        .iter()
+        .filter_map(|&name| {
+            let items: Vec<_> = score.details.iter().filter(|d| service_of(&d.url) == Some(name)).collect();
+            if items.is_empty() {
+                return None;
+            }
+            Some((name, items.iter().filter(|d| d.ms.is_some()).count(), items.len()))
+        })
+        .collect()
+}
+
+/// Discord и YouTube открываются полностью.
+/// Профиль явно сломан: Discord или YouTube не открываются совсем.
+/// Только в этом случае имеет смысл переключаться — каждый перезапуск рвёт звонки.
+pub fn key_service_dead(score: &TestScore) -> bool {
+    services(score).iter().any(|(_, ok, _)| *ok == 0)
+}
+
+fn key_services_ok(score: &TestScore) -> bool {
+    let s = services(score);
+    !s.is_empty() && s.iter().all(|(_, ok, total)| ok == total)
 }
 
 pub enum TestEvent {
@@ -183,9 +259,10 @@ pub fn run_auto_select(
         }
         emit(TestEvent::Progress { index: i, total, profile: p.id.clone() });
         // WinDivert поднимается за доли секунды; упавший профиль ловим за это же время
-        let score = match zapret::spawn(p, game, yt, Duration::from_millis(600)) {
+        let need = best.as_ref().map(|(_, b)| b.ok.max(1));
+        let score = match zapret::spawn(p, game, yt, Duration::from_millis(350)) {
             Ok(child) => {
-                let s = check_all(&targets);
+                let s = run_checks(&targets, 64 * 1024, FAST, need);
                 zapret::kill_child(child);
                 s
             }
@@ -200,8 +277,8 @@ pub fn run_auto_select(
             best = Some((p.id.clone(), score.clone()));
         }
         emit(TestEvent::Result { profile: p.id.clone(), score: score.clone() });
-        // всё открылось — этот профиль и берём, дальше не ищем
-        if score.ok == score.total && score.total > 0 && score.avg_ms < 1500 {
+        // всё открылось или полностью работают Discord и YouTube — берём, дальше не ищем
+        if (score.ok == score.total && score.total > 0) || (key_services_ok(&score) && healthy(&score)) {
             break;
         }
         if stop_at_first_healthy && healthy(&score) {
@@ -209,4 +286,46 @@ pub fn run_auto_select(
         }
     }
     emit(TestEvent::Done { best: best.map(|b| b.0), cancelled: false });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn gives_up_when_profile_cannot_win() {
+        // закрытый порт — мгновенный отказ; «висящий» сервер — до таймаута
+        let hang = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let hang_url = format!("http://{}/", hang.local_addr().unwrap());
+        let targets = vec![
+            "http://127.0.0.1:1/".to_string(),
+            "http://127.0.0.1:1/".to_string(),
+            hang_url.clone(),
+            hang_url,
+        ];
+        let t = Instant::now();
+        let s = run_checks(&targets, 1024, FAST, Some(3));
+        assert!(t.elapsed() < Duration::from_millis(1500), "{:?}", t.elapsed());
+        assert_eq!(s.ok, 0);
+        assert_eq!(s.details.len(), 4);
+    }
+
+    #[test]
+    fn service_grouping() {
+        assert_eq!(service_of("https://gateway.discord.gg"), Some("Discord"));
+        assert_eq!(service_of("https://redirector.googlevideo.com"), Some("YouTube"));
+        assert_eq!(service_of("https://www.google.com"), None);
+        let s = TestScore {
+            ok: 2,
+            total: 3,
+            avg_ms: 100,
+            details: vec![
+                TargetResult { url: "https://discord.com".into(), ms: Some(100), error: None },
+                TargetResult { url: "https://www.youtube.com".into(), ms: None, error: Some("x".into()) },
+                TargetResult { url: "https://i.ytimg.com".into(), ms: Some(100), error: None },
+            ],
+        };
+        assert_eq!(services(&s), vec![("Discord", 1, 1), ("YouTube", 1, 2)]);
+        assert!(!key_services_ok(&s));
+    }
 }

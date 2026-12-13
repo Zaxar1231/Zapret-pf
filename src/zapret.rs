@@ -16,6 +16,19 @@ pub fn is_running() -> bool {
     paths::WINWS_NAMES.iter().any(|n| sys::process_running(n))
 }
 
+/// Как `is_running`, но `None`, если tasklist не ответил и ни один движок не найден.
+pub fn running_state() -> Option<bool> {
+    let mut unknown = false;
+    for n in paths::WINWS_NAMES {
+        match sys::process_state(n) {
+            Some(true) => return Some(true),
+            Some(false) => {}
+            None => unknown = true,
+        }
+    }
+    (!unknown).then_some(false)
+}
+
 pub fn stop() {
     for n in paths::WINWS_NAMES {
         sys::kill_process(n);

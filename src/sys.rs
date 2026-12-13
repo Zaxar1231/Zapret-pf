@@ -29,13 +29,20 @@ pub fn run_ok(program: &str, args: &[&str]) -> bool {
 
 /// Запущен ли процесс с указанным именем (например, `winws.exe`).
 pub fn process_running(image: &str) -> bool {
+    process_state(image).unwrap_or(false)
+}
+
+/// `None` — tasklist не ответил (ошибка запуска или код возврата), состояние неизвестно.
+pub fn process_state(image: &str) -> Option<bool> {
     if !cfg!(windows) {
-        return false;
+        return Some(false);
     }
     let filter = format!("IMAGENAME eq {image}");
-    run("tasklist", &["/FI", &filter, "/NH", "/FO", "CSV"])
-        .map(|o| String::from_utf8_lossy(&o.stdout).to_lowercase().contains(&image.to_lowercase()))
-        .unwrap_or(false)
+    let o = run("tasklist", &["/FI", &filter, "/NH", "/FO", "CSV"])?;
+    if !o.status.success() {
+        return None;
+    }
+    Some(String::from_utf8_lossy(&o.stdout).to_lowercase().contains(&image.to_lowercase()))
 }
 
 pub fn kill_process(image: &str) {

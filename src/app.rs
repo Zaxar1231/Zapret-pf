@@ -231,7 +231,21 @@ impl ZapretApp {
                     last = None;
                     continue;
                 }
-                let r = zapret::is_running();
+                let Some(mut r) = zapret::running_state() else { continue };
+                if !r && last == Some(true) {
+                    // не верим одному ответу tasklist: ложное «упал» = перезапуск движка
+                    // и обрыв голосового звонка в Discord
+                    for _ in 0..3 {
+                        std::thread::sleep(Duration::from_millis(1500));
+                        if zapret::running_state() != Some(false) {
+                            r = true;
+                            break;
+                        }
+                    }
+                    if pause.load(Ordering::Relaxed) {
+                        continue;
+                    }
+                }
                 if last != Some(r) {
                     last = Some(r);
                     Self::send(&tx, &ctx, Msg::Running(r));
@@ -409,14 +423,16 @@ impl ZapretApp {
                     if !self.connected || self.is_busy() {
                         continue;
                     }
-                    if tester::healthy(&score) {
+                    if tester::healthy(&score) && !tester::key_service_dead(&score) {
                         self.health_failures = 0;
                         if let Some(id) = self.cfg.selected_profile.clone() {
                             self.cfg.scores.insert(id, score);
                         }
-                    } else if net {
+                    } else if net && tester::key_service_dead(&score) {
+                        // переключаемся, только если Discord или YouTube не открываются вовсе:
+                        // частичные сбои не стоят обрыва звонка
                         self.health_failures += 1;
-                        if self.health_failures >= 2 {
+                        if self.health_failures >= 3 {
                             self.notify("Текущий профиль перестал работать — ищу другой");
                             self.auto_select(true);
                         } else {
@@ -843,12 +859,39 @@ impl ZapretApp {
                 }
 
                 let fg = if is_sel { pal.on_secondary_container } else { pal.on_surface };
-                widgets::text_at(ui, pos2(rect.left() + 52.0, rect.center().y - 9.0), Align2::LEFT_CENTER, &p.title, theme::semibold(15.0), fg);
-                let mut subtitle = format!("{}.bat", p.id);
-                if best.as_deref() == Some(&p.id) && self.cfg.scores.get(&p.id).map(tester::healthy).unwrap_or(false) {
-                    subtitle = format!("Рекомендуется · {subtitle}");
+                let title_r = widgets::text_at(ui, pos2(rect.left() + 52.0, rect.center().y - 9.0), Align2::LEFT_CENTER, &p.title, theme::semibold(15.0), fg);
+                // подпись: «Discord работает · YouTube нет» или имя файла, если проверки не было
+                let mut job = egui::text::LayoutJob::default();
+                let fmt = |c: Color32, bold: bool| egui::TextFormat {
+                    font_id: if bold { theme::semibold(12.0) } else { theme::regular(12.0) },
+                    color: c,
+                    ..Default::default()
+                };
+                let score = self.cfg.scores.get(&p.id);
+                if best.as_deref() == Some(&p.id) && score.map(tester::healthy).unwrap_or(false) {
+                    widgets::text_at(ui, pos2(title_r.right() + 8.0, title_r.center().y), Align2::LEFT_CENTER, "Рекомендуется", theme::semibold(11.0), pal.primary);
                 }
-                widgets::text_at(ui, pos2(rect.left() + 52.0, rect.center().y + 10.0), Align2::LEFT_CENTER, &subtitle, theme::regular(12.0), pal.on_surface_variant);
+                let svc = score.map(tester::services).unwrap_or_default();
+                if svc.is_empty() {
+                    job.append(&format!("{}.bat", p.id), 0.0, fmt(pal.on_surface_variant, false));
+                } else {
+                    for (i, (name, ok, total)) in svc.iter().enumerate() {
+                        if i > 0 {
+                            job.append(" · ", 0.0, fmt(pal.on_surface_variant, false));
+                        }
+                        let (word, col) = if ok == total {
+                            ("работает", pal.success)
+                        } else if *ok > 0 {
+                            ("частично", pal.tertiary)
+                        } else {
+                            ("нет", pal.error)
+                        };
+                        job.append(&format!("{name} "), 0.0, fmt(fg, false));
+                        job.append(word, 0.0, fmt(col, true));
+                    }
+                }
+                let galley = ui.painter().layout_job(job);
+                ui.painter().galley(pos2(rect.left() + 52.0, rect.center().y + 10.0 - galley.size().y / 2.0), galley, pal.on_surface_variant);
 
                 // результат проверки
                 let right = pos2(rect.right() - 14.0, rect.center().y);

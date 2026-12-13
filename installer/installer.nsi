@@ -88,7 +88,8 @@ Section "${APP_NAME}" SecMain
 
   ; Файлы zapret ставим только при первой установке —
   ; дальше их обновляет само приложение (кнопкой «Обновить»).
-  ${IfNot} ${FileExists} "$INSTDIR\zapret\bin\winws.exe"
+  ${IfNot} ${FileExists} "$INSTDIR\zapret\bin\winws2.exe"
+  ${AndIfNot} ${FileExists} "$INSTDIR\zapret\bin\winws.exe"
     SetOutPath "$INSTDIR\zapret"
     File /r "${ZAPRET_DIR}\*.*"
   ${EndIf}
@@ -128,9 +129,9 @@ Section /o "Исключение в Защитнике Windows" SecDefender
 SectionEnd
 
 !insertmacro MUI_FUNCTION_DESCRIPTION_BEGIN
-  !insertmacro MUI_DESCRIPTION_TEXT ${SecMain} "Приложение и файлы zapret-discord-youtube (профили, winws.exe, списки)."
+  !insertmacro MUI_DESCRIPTION_TEXT ${SecMain} "Приложение и файлы zapret-discord-youtube (профили, winws2.exe, списки)."
   !insertmacro MUI_DESCRIPTION_TEXT ${SecDesktop} "Ярлык приложения на рабочем столе."
-  !insertmacro MUI_DESCRIPTION_TEXT ${SecDefender} "Добавить папку zapret в исключения Microsoft Defender, чтобы он не удалял winws.exe."
+  !insertmacro MUI_DESCRIPTION_TEXT ${SecDefender} "Добавить папку zapret в исключения Microsoft Defender, чтобы он не удалял winws2.exe."
 !insertmacro MUI_FUNCTION_DESCRIPTION_END
 
 Function .onInstSuccess
@@ -153,6 +154,7 @@ Section "Uninstall"
 
   nsExec::Exec 'taskkill /F /IM ZapretPF.exe'
   nsExec::Exec 'taskkill /F /IM winws.exe'
+  nsExec::Exec 'taskkill /F /IM winws2.exe'
   nsExec::Exec 'schtasks /Delete /F /TN ZapretPF'
   nsExec::Exec 'net stop zapret'
   nsExec::Exec 'sc delete zapret'
